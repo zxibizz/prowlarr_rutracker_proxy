@@ -84,7 +84,7 @@ HEALTH_PROBE_CACHE_SECONDS = 15.0
 # ------------------------------------------------------------------ route
 # A proxy pool with session leases. With POOL_API_URL set, the pool picks an exit
 # for the lease LEASE_NAME and traffic goes through POOL_URL under that name,
-# pinned to the exit; the SOCKS5 tunnel above is the fallback. An empty
+# strictly through the lease; the SOCKS5 tunnel above is the fallback. An empty
 # POOL_API_URL means the SOCKS5 tunnel only.
 POOL_URL = _text("POOL_URL", "").rstrip("/")
 POOL_API_URL = _text("POOL_API_URL", "").rstrip("/")

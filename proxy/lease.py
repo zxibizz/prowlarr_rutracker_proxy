@@ -8,14 +8,16 @@ SOCKS5 tunnel as the fallback.
 
 The account must not show up from many addresses, so:
 
-* **The address is pinned.** Traffic names the exit (password ``egress=<ip>``):
-  the pool goes there or refuses, whatever happens to the lease.
+* **Traffic is strictly through the lease** (password ``lease``): it leaves by
+  the lease's exit or the pool refuses it, after its restart, an expiry or a
+  loss too, until the lease is taken again by a ``PUT``. An exit the pool moves
+  is used at once and counted here at the next ``PUT``.
 * **Changes of exit are counted here too.** The pool's own counter is lost when
   it restarts; this one is saved with the exit in ``lease.json``. Every move onto
   a lease counts, the way back from SOCKS5 to the same exit included. Exits are
   compared by address, never by the pool's generation number.
 * **A failing exit is left alone longer every time**, so the route does not flap.
-* **An unreachable API changes nothing.** The pinned route stays in use.
+* **An unreachable API changes nothing.** The lease route stays in use.
 """
 
 from __future__ import annotations
@@ -72,8 +74,7 @@ class Route:
         parts = urllib.parse.urlsplit(base)
         hostport = parts.netloc.rpartition("@")[2]
         user = urllib.parse.quote(config.LEASE_NAME, safe="")
-        password = urllib.parse.quote(f"egress={exit}", safe="=.")
-        url = f"{parts.scheme}://{user}:{password}@{hostport}"
+        url = f"{parts.scheme}://{user}:lease@{hostport}"
         # The exit is part of the name: clients are pooled by it and must not outlive a change.
         return cls(f"pool:{config.LEASE_NAME}:{exit}", url, True, exit)
 

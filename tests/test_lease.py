@@ -137,7 +137,7 @@ class PutTest(_Configured):
         route = router.current()
         self.assertTrue(route.is_pool)
         self.assertEqual(route.exit, A)
-        self.assertEqual(route.proxy_url, f"http://rutracker:egress={A}@pool.test:8080")
+        self.assertEqual(route.proxy_url, "http://rutracker:lease@pool.test:8080")
         self.assertEqual(self.events, [(None, A)])
         self.assertEqual(self.saved(), {"exit": A, "switches": []})
         self.assertEqual(stat.S_IMODE(os.stat(config.LEASE_STATE_PATH).st_mode), 0o600)
@@ -242,6 +242,15 @@ class PutTest(_Configured):
             handle.write("rotated")
         router.refresh()
         self.assertEqual(self.api.calls[-1][2], "Bearer rotated")
+
+
+class RouteTest(_Configured):
+    def test_name_follows_the_exit_while_the_url_does_not(self) -> None:
+        first, second = Route.lease(A), Route.lease(B)
+        self.assertEqual(first.proxy_url, "http://rutracker:lease@pool.test:8080")
+        self.assertEqual(second.proxy_url, first.proxy_url)
+        # Clients are pooled by the name: a new exit must get a new one.
+        self.assertNotEqual(first.name, second.name)
 
 
 class RestartTest(_Configured):
@@ -497,7 +506,7 @@ class UpstreamOnRouteTest(_Configured):
         self.up = Upstream(self.route_router)
         self.calls: list[str] = []
         route = self.route_router.current()
-        self.assertEqual(self.up.session.proxies["https"], f"http://rutracker:egress={A}@pool.test:8080")
+        self.assertEqual(self.up.session.proxies["https"], "http://rutracker:lease@pool.test:8080")
         self.up._session_for(route).mount("https://", _Fail(self.calls))
         self.up._session_for(self.route_router.vpn).mount("https://", _Ok(self.calls))
 

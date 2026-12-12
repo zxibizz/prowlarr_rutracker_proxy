@@ -96,8 +96,13 @@ the proxy does not pick exits itself: it rents one from the pool. Every
 `LEASE_CHECK_SECONDS` it renews a lease named `LEASE_NAME` through the pool's
 management API (`PUT /sessions/<name>`, bearer token read from
 `API_TOKEN_FILE`), and the pool answers with the exit it holds for that name.
-Everything then goes through `POOL_URL` with the password `egress=<exit>`, so
-every request leaves from that one address. With `POOL_API_URL` empty, or while
+Everything then goes through `POOL_URL` as `LEASE_NAME` with the password
+`lease`: a request leaves by the lease's exit or the pool refuses it, which it
+does without an active lease (after its restart, an expiry or a loss) until the
+proxy's next `PUT` takes one again. The `egress=<exit>` password is no longer
+used. This needs a pool that knows the `lease` password: any version with
+`STATE_FILE` does, an older one with only `LEASE_PORTS` may not and would not be
+strict. With `POOL_API_URL` empty, or while
 the lease is lost or refused, the SOCKS5 tunnel (`SOCKS5_URL`) carries the
 traffic as before.
 
@@ -108,7 +113,8 @@ The account stays out of the choice:
   `LEASE_PREFER_UPSTREAM_MARGIN`); no cookies or credentials take part.
 * **The exit is kept.** The proxy asks for its last exit back
   (`prefer_egress`), and the pool refuses rather than silently moving the lease
-  to another address. The lease expires after `LEASE_TTL` without renewal.
+  to another address. When the pool does move a live lease, traffic follows at
+  once, and the proxy notices at its next renewal. The lease expires after `LEASE_TTL` without renewal.
 * **It changes rarely.** The pool moves a lease at most once per
   `LEASE_MIN_SWITCH_SECONDS`, and the proxy moves onto a lease at most
   `LEASE_MAX_SWITCHES_PER_DAY` times a day: to a new exit, or back from SOCKS5 to
