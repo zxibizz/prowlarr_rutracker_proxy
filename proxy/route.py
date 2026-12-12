@@ -15,7 +15,13 @@ Two rules keep the account out of it:
   sees guests, not the account, on every candidate address.
 * **The route changes rarely.** The account's session only travels the route
   that was picked, the pick survives restarts (``route.json``), a good route is
-  kept on re-checks, and there is a floor on the time between selections.
+  kept on re-checks, and a new pool address is taken at most once per
+  ROUTE_RESELECT_SECONDS.
+* **The address is pinned.** Once picked, the session asks the pool for its
+  exit address explicitly (password ``egress=<ip>``): the pool then refuses
+  rather than quietly moving the session to another exit when that proxy dies,
+  idles out or the pool restarts, and the router falls back to SOCKS5 - the
+  account's usual address.
 
 Traffic through a pool proxy is always a TLS tunnel to port 443 with the
 certificate checked, so the proxy sees the hostname and nothing else.
@@ -53,10 +59,14 @@ class TunnelError(OSError):
 class Route:
     """One way out. ``session_name`` is None for the SOCKS5 tunnel."""
 
-    def __init__(self, name: str, proxy_url: str | None, session_name: str | None = None) -> None:
+    def __init__(
+        self, name: str, proxy_url: str | None, session_name: str | None = None, egress: str | None = None
+    ) -> None:
         self.name = name
         self.proxy_url = proxy_url
         self.session_name = session_name
+        # The exit address the pool must keep this session on; None while unpinned.
+        self.egress = egress
         # What the last probe saw; for /status and the logs.
         self.exit_ip: str | None = None
         self.colo: str | None = None
@@ -68,12 +78,23 @@ class Route:
         return cls("vpn", config.SOCKS5_URL or None)
 
     @classmethod
-    def pool(cls, session_name: str | None = None) -> "Route":
+    def pool(cls, session_name: str | None = None, egress: str | None = None) -> "Route":
         session_name = session_name or "rt-" + secrets.token_hex(4)
-        parts = urllib.parse.urlsplit(config.POOL_URL)
-        # The pool ignores the password; the user name is the sticky session.
-        url = f"{parts.scheme or 'http'}://{session_name}:x@{parts.netloc or parts.path}"
-        return cls(f"pool:{session_name}", url, session_name)
+        base = config.POOL_URL if "://" in config.POOL_URL else "http://" + config.POOL_URL
+        parts = urllib.parse.urlsplit(base)
+        hostport = parts.netloc.rpartition("@")[2]
+        # The user name is the sticky session; "egress=<ip>" pins its exit, anything else is ignored.
+        password = f"egress={egress}" if egress else "x"
+        url = f"{parts.scheme}://{session_name}:{urllib.parse.quote(password, safe='=.')}@{hostport}"
+        return cls(f"pool:{session_name}", url, session_name, egress)
+
+    def pinned(self) -> "Route":
+        """The same sticky session, held to the exit address the probe saw."""
+        if not self.is_pool or not self.exit_ip or self.egress == self.exit_ip:
+            return self
+        route = Route.pool(self.session_name, egress=self.exit_ip)
+        route.exit_ip, route.colo, route.latency = self.exit_ip, self.colo, self.latency
+        return route
 
     @property
     def is_pool(self) -> bool:
@@ -182,15 +203,23 @@ def probe(route: Route, mirror: str, session_factory: Callable[[Route], requests
     timeout = config.ROUTE_PROBE_TIMEOUT
     route.latency = None
     route.error = None
+    route.exit_ip = None
     with session_factory(route) as session:
         try:
             trace = session.get(mirror + TRACE_PATH, headers=headers, timeout=timeout, allow_redirects=False)
             fields = dict(
                 line.split("=", 1) for line in trace.text.splitlines() if "=" in line
             )
-            route.exit_ip = fields.get("ip") or route.exit_ip
+            route.exit_ip = fields.get("ip") or None
             route.colo = fields.get("colo") or route.colo
             trace.close()
+            if not route.exit_ip:
+                route.error = "the trace did not show the exit address"
+                raise TunnelError(route.error)
+            if route.egress and route.exit_ip != route.egress:
+                # Pinned, yet another address: never send the account through it.
+                route.error = f"exit is {route.exit_ip}, pinned to {route.egress}"
+                raise TunnelError(route.error)
 
             started = time.monotonic()
             page = session.get(
@@ -230,6 +259,8 @@ class Router:
         self._ready = threading.Event()
         self._selecting = False
         self._last_selection = float("-inf")
+        # When the account last moved to a new pool address.
+        self._last_pool_switch = float("-inf")
         self._slow = 0
         self._failures = 0
         self.switches = 0
@@ -268,7 +299,7 @@ class Router:
         if not self.enabled:
             return False
         reason = None
-        switched = False
+        switched = None
         with self._lock:
             if route is not self._current:
                 return False
@@ -276,9 +307,8 @@ class Router:
                 self._failures += 1
                 if route.is_pool and self._failures >= config.ROUTE_FAIL_STREAK:
                     log.warning("%s failed %d times in a row; falling back to SOCKS5", route.name, self._failures)
-                    self._switch_locked(self.vpn, "failures")
-                    switched = True
-                    # Back on the account's usual address; look again after the short wait.
+                    switched = self._switch_locked(self.vpn, "failures")
+                    # Back on the account's usual address; a new pool address only once _due_locked allows.
                     reason = "failures"
             else:
                 self._failures = 0
@@ -290,9 +320,11 @@ class Router:
                     self._slow = 0
             if reason and not self._due_locked():
                 reason = None
+        if switched:
+            self._notify(*switched)
         if reason:
             self._spawn(reason, None if switched else route)
-        return switched
+        return switched is not None
 
     def status(self) -> dict:
         with self._lock:
@@ -310,8 +342,16 @@ class Router:
 
     # ------------------------------------------------------------------ selection
     def _due_locked(self) -> bool:
-        wait = config.ROUTE_RESELECT_SECONDS if self._current.is_pool else config.ROUTE_RETRY_SECONDS
-        return not self._selecting and self._clock() - self._last_selection >= wait
+        now = self._clock()
+        if self._selecting:
+            return False
+        if self._current.is_pool:
+            return now - self._last_selection >= config.ROUTE_RESELECT_SECONDS
+        # On SOCKS5: look again soon, but a new pool address no more often than the floor.
+        return (
+            now - self._last_selection >= config.ROUTE_RETRY_SECONDS
+            and now - self._last_pool_switch >= config.ROUTE_RESELECT_SECONDS
+        )
 
     def _spawn(self, reason: str, keep: Route | None) -> None:
         with self._lock:
@@ -355,16 +395,19 @@ class Router:
         with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
             probed = list(pool.map(run, candidates))
 
-        best = self._choose(probed, keep)
+        best = self._choose(probed, keep).pinned()
+        switched = None
         with self._lock:
             self.last_reason = reason
             self.last_candidates = [route.status() for route in probed]
             if best is not self._current:
-                self._switch_locked(best, reason)
+                switched = self._switch_locked(best, reason)
             else:
                 log.info("keeping %s", best.describe())
             self._slow = 0
             self._failures = 0
+        if switched:
+            self._notify(*switched)
         self._save(best)
         return best
 
@@ -389,19 +432,36 @@ class Router:
             return vpn
         return best
 
-    def _switch_locked(self, route: Route, reason: str) -> None:
+    def _switch_locked(self, route: Route, reason: str) -> tuple[Route, Route]:
         previous = self._current
         self._current = route
         self._since = time.time()
         self._slow = 0
         self._failures = 0
         self.switches += 1
+        if route.is_pool:
+            self._last_pool_switch = self._clock()
         log.warning("route: %s -> %s (%s)", previous.describe(), route.describe(), reason)
-        for listener in self._listeners:
-            try:
-                listener(previous, route)
-            except Exception as exc:  # noqa: BLE001 - a listener must not block the switch
-                log.error("route switch listener failed: %s", exc)
+        return previous, route
+
+    def _notify(self, previous: Route, route: Route) -> None:
+        """Run the switch listeners outside the lock and off the request's thread.
+
+        One of them talks to FlareSolverr, which can take a minute; meanwhile
+        every request and relay tunnel needs current().
+        """
+
+        def run() -> None:
+            for listener in self._listeners:
+                try:
+                    listener(previous, route)
+                except Exception as exc:  # noqa: BLE001 - a listener must not break the switch
+                    log.error("route switch listener failed: %s", exc)
+
+        if self._background:
+            threading.Thread(target=run, name="route-switch", daemon=True).start()
+        else:
+            run()
 
     # ------------------------------------------------------------------ persistence
     def _load(self) -> Route | None:
@@ -414,10 +474,11 @@ class Router:
             log.warning("ignoring unreadable route file: %s", exc)
             return None
         name = state.get("session")
-        if not name:
+        egress = state.get("exit_ip")
+        if not name or not egress:
             return None
-        route = Route.pool(name)
-        route.exit_ip = state.get("exit_ip")
+        route = Route.pool(name, egress=egress)
+        route.exit_ip = egress
         route.colo = state.get("colo")
         log.info("last route was %s; checking it first", route.describe())
         return route

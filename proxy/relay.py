@@ -41,6 +41,9 @@ def allowed_hosts() -> list[str]:
 
 
 class RelayHandler(socketserver.StreamRequestHandler):
+    # Unbuffered, so reading the request never swallows the first bytes of the tunnel.
+    rbufsize = 0
+
     def handle(self) -> None:
         self.connection.settimeout(30)
         try:
@@ -76,9 +79,6 @@ class RelayHandler(socketserver.StreamRequestHandler):
         try:
             self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
             self.wfile.flush()
-            leftover = self.rfile.peek(0) if hasattr(self.rfile, "peek") else b""
-            if leftover:
-                upstream.sendall(self.rfile.read(len(leftover)))
             pipe(self.connection, upstream)
         finally:
             upstream.close()
@@ -132,7 +132,8 @@ class RelayServer(socketserver.ThreadingTCPServer):
 
 
 def start(router: Router) -> RelayServer | None:
-    if config.RELAY_PORT <= 0:
+    # Without a pool the browser can use SOCKS5 directly, as it always did.
+    if config.RELAY_PORT <= 0 or not router.enabled:
         return None
     server = RelayServer((config.BIND, config.RELAY_PORT), router)
     threading.Thread(target=server.serve_forever, name="relay", daemon=True).start()

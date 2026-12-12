@@ -110,6 +110,39 @@ class ProbeIsAnonymousTest(_Configured):
         # Through the sticky session, i.e. the address being measured.
         self.assertEqual(proxies[0]["https"], "http://rt-test:x@pool.test:8080")
 
+    def _pinned_probe(self, trace: bytes) -> Route:
+        def factory(route):
+            session = anonymous_session(route)
+            recorder = _Recorder([], [])
+            original = recorder.send
+
+            def send(request, **kwargs):
+                response = original(request, **kwargs)
+                if request.url.endswith("/cdn-cgi/trace"):
+                    response._content = trace
+                    response.raw = io.BytesIO(trace)
+                return response
+
+            recorder.send = send
+            session.mount("https://", recorder)
+            return session
+
+        route = Route.pool("rt-pin", egress="203.0.113.7")
+        self.assertEqual(route.proxy_url, "http://rt-pin:egress=203.0.113.7@pool.test:8080")
+        probe(route, "https://rutracker.org", session_factory=factory)
+        return route
+
+    def test_pinned_session_on_its_address_passes(self) -> None:
+        self.assertEqual(self._pinned_probe(b"ip=203.0.113.7\ncolo=FRA\n").exit_ip, "203.0.113.7")
+
+    def test_pinned_session_on_another_address_fails(self) -> None:
+        with self.assertRaises(OSError):
+            self._pinned_probe(b"ip=198.51.100.1\ncolo=AMS\n")
+
+    def test_trace_without_address_fails(self) -> None:
+        with self.assertRaises(OSError):
+            self._pinned_probe(b"colo=AMS\n")
+
     def test_selection_never_uses_the_account_session(self) -> None:
         up = Upstream(Router(probe_fn=lambda route, mirror: 1.0, background=False))
         before = dict(up.session.cookies)
@@ -209,6 +242,21 @@ class SelectionTest(_Configured):
         self.assertIsNot(chosen, keep)
         self.assertEqual(chosen.latency, 0.8)
 
+    def test_chosen_session_is_pinned_to_its_exit(self) -> None:
+        router = self._router(_FakeProbe([3.0, 0.9, 2.0], vpn=None, exits=["a", "b", "c"]))
+        chosen = self._run(router)
+        self.assertEqual(chosen.egress, "b")
+        self.assertTrue(chosen.proxy_url.endswith(":egress=b@pool.test:8080"), chosen.proxy_url)
+        self.assertIs(router.current(), chosen)
+
+    def test_listeners_run_outside_the_lock(self) -> None:
+        router = self._router(_FakeProbe([0.9, 3.0, 3.0], vpn=None, exits=["a", "b", "c"]))
+        seen = []
+        # current() takes the lock: this would deadlock if listeners ran under it.
+        router.on_switch(lambda previous, current: seen.append((previous.name, router.current().name)))
+        chosen = self._run(router)
+        self.assertEqual(seen, [("vpn", chosen.name)])
+
     def test_choice_is_saved_and_checked_first_after_restart(self) -> None:
         router = self._router(_FakeProbe([3.0, 0.9, 2.0], vpn=None, exits=["a", "b", "c"]))
         chosen = self._run(router)
@@ -218,6 +266,7 @@ class SelectionTest(_Configured):
         self.assertEqual(state["exit_ip"], "b")
         restored = Router(probe_fn=lambda r, m: 1.0, background=False)._load()
         self.assertEqual(restored.name, chosen.name)
+        self.assertEqual(restored.egress, "b")
 
 
 class NoteTest(_Configured):
@@ -263,6 +312,24 @@ class NoteTest(_Configured):
         self.assertFalse(router.note(route, failed=True))
         self.assertTrue(router.note(route, failed=True))
         self.assertIs(router.current(), router.vpn)
+
+    def test_new_pool_address_at_most_once_per_floor(self) -> None:
+        calls = []
+        router = self._router(lambda route, mirror: calls.append(route) or (_ for _ in ()).throw(OSError("x")))
+        route = self._on_pool(router)
+        router.note(route, failed=True)
+        router.note(route, failed=True)
+        self.assertIs(router.current(), router.vpn)
+        self.assertEqual(calls, [], "a fresh address right after losing one")
+
+        self.now += config.ROUTE_RETRY_SECONDS + 1
+        for _ in range(3):
+            router.note(router.vpn, elapsed=20.0)
+        self.assertEqual(calls, [], "the floor counts from the last move to a pool address")
+
+        self.now += config.ROUTE_RESELECT_SECONDS
+        router.note(router.vpn, elapsed=20.0)
+        self.assertTrue(calls)
 
     def test_stale_route_is_ignored(self) -> None:
         router = self._router()
@@ -324,6 +391,23 @@ class UpstreamOnRouteTest(_Configured):
         self.assertIs(router.current(), router.vpn)
         # A pool failure is the route's fault, not the mirror's.
         self.assertEqual(up.active, "https://rutracker.org")
+
+    def test_pool_failure_blames_no_mirror_and_post_is_not_resent(self) -> None:
+        from proxy.upstream import RouteFailed
+
+        router = Router(probe_fn=lambda r, m: (_ for _ in ()).throw(OSError("x")), clock=self.clock, background=False)
+        route = Route.pool("rt-now")
+        with router._lock:
+            router._switch_locked(route, "test")
+        up = Upstream(router)
+        calls = []
+        up._session_for(route).mount("https://", _Fail(calls))
+        up._session_for(router.vpn).mount("https://", _Ok(calls))
+        with self.assertRaises(RouteFailed):
+            up.request("POST", "/forum/login.php", body=b"x=1")
+        self.assertEqual(calls, ["pool"], "neither resent through SOCKS5 nor tried on the other mirror")
+        self.assertEqual(up.active, "https://rutracker.org")
+        self.assertEqual(up._failures, 0)
 
 
 class _Echo:

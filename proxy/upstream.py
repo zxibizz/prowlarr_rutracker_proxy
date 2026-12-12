@@ -56,6 +56,10 @@ class UpstreamError(Exception):
     """No mirror could serve the request."""
 
 
+class RouteFailed(UpstreamError):
+    """The pool session failed: the route's fault, so no mirror is blamed for it."""
+
+
 class UpstreamResponse:
     def __init__(self, status: int, headers: list[tuple[str, str]], content: bytes, url: str, mirror: str):
         self.status = status
@@ -112,7 +116,10 @@ class Upstream:
         with self._session_lock:
             session = self._sessions.get(route.name)
             if session is None:
-                session = self._sessions[route.name] = self._new_session(route.proxy_url)
+                session = self._new_session(route.proxy_url)
+                # A request that took a route just before a switch must not bring its client back for good.
+                if route is self.router.vpn or route is self.router.current():
+                    self._sessions[route.name] = session
             return session
 
     @staticmethod
@@ -282,11 +289,16 @@ class Upstream:
                 allow_redirects=False,
             )
         except requests.RequestException as exc:
-            if not self.router.note(route, failed=True) or not route.is_pool:
+            switched = self.router.note(route, failed=True)
+            if not route.is_pool:
                 raise
-            # The pool session gave out and the router fell back: try once more there.
-            log.warning("%s %s failed through %s (%s); retrying on %s", method, url, route.name, exc, self.router.current().name)
-            return self._send(method, url, headers, body, cookies)
+            if switched and method in ("GET", "HEAD"):
+                # The pool session gave out and the router fell back: try once more there.
+                log.warning("%s %s failed through %s (%s); retrying on %s", method, url, route.name, exc, self.router.current().name)
+                return self._send(method, url, headers, body, cookies)
+            # Not the mirror's fault, so not counted against it; a POST (a login) is not resent
+            # from a second address seconds later.
+            raise RouteFailed(f"{route.name}: {exc}") from exc
         self.router.note(route, elapsed=response.elapsed.total_seconds())
         return response
 
