@@ -15,7 +15,7 @@ re-request directly with the cookie *and* the matching UA.
 
 The clearance also only counts from the address that won it, so the browser
 leaves through the same way out as the requests: on a pool lease, the pool's
-login port pinned to the lease's exit (``egress=<exit>``); otherwise SOCKS5.
+lease port (no login, the lease's current exit); otherwise SOCKS5.
 """
 
 from __future__ import annotations
@@ -110,13 +110,10 @@ class FlareSolverr:
             route = self._route()
         exit_ip = self._lease_exit(route)
         if exit_ip and config.FLARESOLVERR_LEASE_PROXY_URL:
-            # The pool's login port: the password pins the browser to the lease's
-            # exit, so it shows the tracker the same address as the requests do.
-            return {
-                "url": config.FLARESOLVERR_LEASE_PROXY_URL,
-                "username": getattr(config, "LEASE_NAME", "rutracker"),
-                "password": f"egress={exit_ip}",
-            }
+            # The pool's lease port asks for no login and leaves through the
+            # lease's current exit or refuses. Chrome under FlareSolverr cannot
+            # log in to a proxy: it would silently go direct.
+            return {"url": config.FLARESOLVERR_LEASE_PROXY_URL}
         if not config.SOCKS5_URL:
             return None
         # Chrome's --proxy-server has no socks5h scheme and fails the whole

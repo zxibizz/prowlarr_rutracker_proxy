@@ -122,10 +122,17 @@ The account stays out of the choice:
   after an hour on the exit starts the count over.
 
 FlareSolverr's browser must leave from the same address as the requests that
-carry its clearance. Chrome only sends proxy credentials after a `407`, so
-`FLARESOLVERR_LEASE_PROXY_URL` points at the pool's login port, which asks for
-them; the browser is given the user `LEASE_NAME` and the password
-`egress=<exit>`. On SOCKS5 the browser uses `SOCKS5_URL` as well.
+carry its clearance. FlareSolverr's Chrome cannot use a proxy that wants a
+login: it silently goes out directly. So `FLARESOLVERR_LEASE_PROXY_URL` points
+not at the pool's login port but at a lease port without a login, which the pool
+binds to this lease (its `LEASE_PORTS`, e.g. `8090=rutracker`): connections
+there leave through the lease's current exit or are refused. On SOCKS5 the
+browser uses `SOCKS5_URL`.
+
+Browser sessions are off by default (`FLARESOLVERR_SESSION_TTL_MINUTES=0`), so
+every solve carries its proxy. FlareSolverr recreates a lost or expired session
+without a proxy, and that browser would go out directly; a value above `0`
+reuses the browser but accepts this risk.
 
 While FlareSolverr is enabled and `FLARESOLVERR_LEASE_PROXY_URL` is empty, **no
 lease is taken at all**: the browser would leave through SOCKS5 while the
@@ -241,7 +248,7 @@ scripts/test_indexer.py               end to end through Prowlarr
 | `POOL_URL` | — | the pool's proxy port for traffic, e.g. `http://pool:8080` |
 | `POOL_API_URL` | — | the pool's management API; empty means SOCKS5 only |
 | `API_TOKEN_FILE` | — | file with the bearer token for `POOL_API_URL` (read on every call) |
-| `LEASE_NAME` | `rutracker` | the lease's name, and the proxy user name FlareSolverr's browser sends |
+| `LEASE_NAME` | `rutracker` | the lease's name |
 | `LEASE_CHECK_SECONDS` | `300` | how often the lease is renewed |
 | `LEASE_PROBE_URL` | `https://rutracker.net/forum/index.php` | what the pool measures candidates with (anonymously) |
 | `LEASE_UPSTREAMS` | `awg-nl` | the pool's own upstreams a candidate must beat |
@@ -251,10 +258,10 @@ scripts/test_indexer.py               end to end through Prowlarr
 | `LEASE_TTL` | `1800` | the lease expires this long after its last renewal |
 | `ROUTE_FAIL_STREAK` | `2` | failures in a row through the lease before falling back to SOCKS5 |
 | `ROUTE_SLOW_SECONDS` / `ROUTE_SLOW_STREAK` | `8` / `3` | this many slower requests in a row ask the pool for a faster exit |
-| `FLARESOLVERR_LEASE_PROXY_URL` | — | proxy for FlareSolverr's browser on a lease: the pool's login port (it answers `407`). Empty with FlareSolverr enabled means no lease, SOCKS5 only |
+| `FLARESOLVERR_LEASE_PROXY_URL` | — | proxy for FlareSolverr's browser on a lease: the pool's lease port without a login (the pool's `LEASE_PORTS`). Empty with FlareSolverr enabled means no lease, SOCKS5 only |
 | `FLARESOLVERR_URL` | `http://flaresolverr:8191` | set empty, or `FLARESOLVERR_ENABLED=false`, to disable |
 | `FLARESOLVERR_TIMEOUT_MS` | `60000` | per-solve budget |
-| `FLARESOLVERR_SESSION_TTL_MINUTES` | `30` | `0` launches a fresh browser per solve |
+| `FLARESOLVERR_SESSION_TTL_MINUTES` | `0` | `0` launches a fresh browser per solve. Above `0` a session is reused, but one that FlareSolverr lost or expired comes back without a proxy |
 | `MIRROR_FAIL_THRESHOLD` | `2` | consecutive failures before switching mirror |
 | `MIRROR_RECHECK_SECONDS` | `900` | how long a demoted mirror stays demoted |
 | `REQUEST_DELAY` | `0.25` | minimum gap between upstream requests, in seconds |

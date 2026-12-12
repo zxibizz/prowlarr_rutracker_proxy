@@ -19,7 +19,7 @@ from proxy.flaresolverr import FlareSolverr  # noqa: E402
 from proxy.session import CaptchaRequired, LoginFailed, RuTrackerSession  # noqa: E402
 from proxy.upstream import Upstream  # noqa: E402
 
-POOL_LOGIN_PORT = "http://pool.test:8082"
+POOL_LEASE_PORT = "http://pool.test:8090"
 
 
 def lease(exit_ip: str | None) -> SimpleNamespace:
@@ -43,27 +43,17 @@ class ConfigCase(unittest.TestCase):
 
 class ProxyBlockTest(ConfigCase):
     def setUp(self) -> None:
-        self.override(FLARESOLVERR_LEASE_PROXY_URL=POOL_LOGIN_PORT, SOCKS5_URL="socks5h://tunnel.test:1080")
+        self.override(FLARESOLVERR_LEASE_PROXY_URL=POOL_LEASE_PORT, SOCKS5_URL="socks5h://tunnel.test:1080")
 
-    def test_lease_route_uses_the_pool_login_port(self) -> None:
-        self.override(LEASE_NAME="rt-test")
+    def test_lease_route_uses_the_pool_lease_port_without_a_login(self) -> None:
         solver = FlareSolverr(route_fn=lambda: lease("203.0.113.7"))
-        self.assertEqual(
-            solver._proxy_block(),
-            {"url": POOL_LOGIN_PORT, "username": "rt-test", "password": "egress=203.0.113.7"},
-        )
-
-    def test_lease_name_defaults_to_rutracker(self) -> None:
-        if hasattr(config, "LEASE_NAME"):
-            self.override(LEASE_NAME="rutracker")
-        solver = FlareSolverr(route_fn=lambda: lease("203.0.113.7"))
-        self.assertEqual(solver._proxy_block()["username"], "rutracker")
+        self.assertEqual(solver._proxy_block(), {"url": POOL_LEASE_PORT})
 
     def test_socks_route_uses_socks5(self) -> None:
         solver = FlareSolverr(route_fn=lambda: SOCKS)
         self.assertEqual(solver._proxy_block(), {"url": "socks5://tunnel.test:1080"})
 
-    def test_lease_without_an_exit_or_a_login_port_falls_back_to_socks5(self) -> None:
+    def test_lease_without_an_exit_or_a_lease_port_falls_back_to_socks5(self) -> None:
         self.assertEqual(FlareSolverr(route_fn=lambda: lease(None))._proxy_block(), {"url": "socks5://tunnel.test:1080"})
         self.override(FLARESOLVERR_LEASE_PROXY_URL="")
         self.assertEqual(
@@ -79,7 +69,7 @@ class ProxyBlockTest(ConfigCase):
 class SessionPerExitTest(ConfigCase):
     def setUp(self) -> None:
         self.override(
-            FLARESOLVERR_LEASE_PROXY_URL=POOL_LOGIN_PORT,
+            FLARESOLVERR_LEASE_PROXY_URL=POOL_LEASE_PORT,
             SOCKS5_URL="socks5h://tunnel.test:1080",
             FLARESOLVERR_URL="http://flaresolverr.test:8191",
             FLARESOLVERR_ENABLED=True,
@@ -105,7 +95,7 @@ class SessionPerExitTest(ConfigCase):
         solver = self.solver(lambda: self.route)
         solver.solve("https://rutracker.org/forum/index.php")
         first = solver._session_id
-        self.assertEqual(self.posts[0]["proxy"]["password"], "egress=203.0.113.7")
+        self.assertEqual(self.posts[0]["proxy"], {"url": POOL_LEASE_PORT})
 
         solver.solve("https://rutracker.org/forum/index.php")
         self.assertEqual(self.commands(), ["sessions.create", "request.get", "request.get"])
@@ -117,7 +107,7 @@ class SessionPerExitTest(ConfigCase):
         )
         self.assertEqual(self.posts[3]["session"], first)
         self.assertNotEqual(solver._session_id, first)
-        self.assertEqual(self.posts[4]["proxy"]["password"], "egress=198.51.100.9")
+        self.assertEqual(self.posts[4]["proxy"], {"url": POOL_LEASE_PORT})
         self.assertEqual(self.posts[5]["session"], solver._session_id)
 
     def test_lease_to_socks5_also_replaces_the_session(self) -> None:
@@ -134,6 +124,18 @@ class SessionPerExitTest(ConfigCase):
         solver.solve("https://rutracker.org/forum/index.php")
         self.assertEqual(self.commands(), ["sessions.create", "request.get", "request.get"])
         self.assertEqual(self.posts[0]["proxy"], {"url": "socks5://tunnel.test:1080"})
+
+    @unittest.skipIf("FLARESOLVERR_SESSION_TTL_MINUTES" in os.environ, "the default is overridden")
+    def test_by_default_there_is_no_session_and_every_solve_carries_the_proxy(self) -> None:
+        self.doCleanups()  # back to the configured TTL
+        self.assertEqual(config.FLARESOLVERR_SESSION_TTL_MINUTES, 0)
+        self.override(FLARESOLVERR_LEASE_PROXY_URL=POOL_LEASE_PORT, FLARESOLVERR_ENABLED=True,
+                      FLARESOLVERR_URL="http://flaresolverr.test:8191")
+        solver = self.solver(lambda: self.route)
+        solver.solve("https://rutracker.org/forum/index.php")
+        solver.solve("https://rutracker.org/forum/index.php")
+        self.assertEqual(self.commands(), ["request.get", "request.get"])
+        self.assertEqual([post["proxy"] for post in self.posts], [{"url": POOL_LEASE_PORT}] * 2)
 
 
 class SessionCase(ConfigCase):
