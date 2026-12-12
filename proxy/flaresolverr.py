@@ -73,6 +73,9 @@ class FlareSolverr:
     # FlareSolverr itself is a neighbour on the compose network; only the browser
     # it drives needs the SOCKS tunnel, which is what this block asks for.
     def _proxy_block(self) -> dict | None:
+        if config.FLARESOLVERR_PROXY_URL:
+            # The relay: the browser then leaves through the proxy's current route.
+            return {"url": config.FLARESOLVERR_PROXY_URL}
         if not config.SOCKS5_URL:
             return None
         # Chrome's --proxy-server has no socks5h scheme and fails the whole

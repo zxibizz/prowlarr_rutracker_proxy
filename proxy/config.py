@@ -75,8 +75,41 @@ HEALTH_PROBE_URL = _text("HEALTH_PROBE_URL", "https://www.google.com/generate_20
 HEALTH_PROBE_TIMEOUT = _float("HEALTH_PROBE_TIMEOUT", 5.0)
 HEALTH_PROBE_CACHE_SECONDS = 15.0
 
+# ------------------------------------------------------------------ route
+# A proxy pool with sticky sessions (``http://<session>@host:port`` keeps one exit
+# per session name). When set, the fastest of POOL_CANDIDATES sticky sessions is
+# picked by anonymous probes and used for everything; the SOCKS5 tunnel above is
+# the fallback. Empty means the SOCKS5 tunnel only.
+POOL_URL = _text("POOL_URL", "").rstrip("/")
+POOL_CANDIDATES = _int("POOL_CANDIDATES", 6)
+# Per request of a probe (connect, then waiting for the answer).
+ROUTE_PROBE_TIMEOUT = _float("ROUTE_PROBE_TIMEOUT", 10.0)
+# A request slower than this counts towards ROUTE_SLOW_STREAK.
+ROUTE_SLOW_SECONDS = _float("ROUTE_SLOW_SECONDS", 8.0)
+ROUTE_SLOW_STREAK = _int("ROUTE_SLOW_STREAK", 3)
+# This many failed requests in a row through a pool session fall back to SOCKS5.
+ROUTE_FAIL_STREAK = _int("ROUTE_FAIL_STREAK", 2)
+# The least time between two selections: every switch to a pool session shows
+# the account to the tracker from another address.
+ROUTE_RESELECT_SECONDS = _float("ROUTE_RESELECT_SECONDS", 1800.0)
+# The same while on the SOCKS5 fallback, which is the account's usual address.
+ROUTE_RETRY_SECONDS = _float("ROUTE_RETRY_SECONDS", 600.0)
+# The current session is kept while it is at most this much slower than the best.
+ROUTE_KEEP_MARGIN = _float("ROUTE_KEEP_MARGIN", 1.5)
+ROUTE_PATH = os.path.join(STATE_DIR, "route.json")
+
+# A CONNECT relay for FlareSolverr's browser, so it leaves through the same route
+# (and so the same address) as the requests that use its clearance. 0 disables it.
+RELAY_PORT = _int("RELAY_PORT", 8791)
+# Hosts the relay tunnels to, on port 443 only: a host matches itself and its
+# subdomains. The mirrors are always allowed.
+RELAY_ALLOWED_HOSTS = _list("RELAY_ALLOWED_HOSTS", "rutracker.org,rutracker.net,rutracker.cc,challenges.cloudflare.com")
+
 # ------------------------------------------------------------------ flaresolverr
 FLARESOLVERR_URL = _text("FLARESOLVERR_URL", "http://flaresolverr:8191").rstrip("/")
+# The proxy FlareSolverr's browser is given; empty means SOCKS5_URL. Point it at
+# the relay above when a pool is in use.
+FLARESOLVERR_PROXY_URL = _text("FLARESOLVERR_PROXY_URL", "")
 FLARESOLVERR_TIMEOUT_MS = _int("FLARESOLVERR_TIMEOUT_MS", 60000)
 FLARESOLVERR_SESSION_TTL_MINUTES = _int("FLARESOLVERR_SESSION_TTL_MINUTES", 30)
 FLARESOLVERR_ENABLED = _bool("FLARESOLVERR_ENABLED", True)

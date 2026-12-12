@@ -4,8 +4,9 @@
 Everything that leaves this container for the tracker goes through here. Three
 things happen on the way:
 
-1. **SOCKS5.** All requests are issued through ``socks5h://``, so the tracker's
-   name is resolved at the far end of the tunnel rather than locally.
+1. **Route.** Requests go through the current route (see ``route.py``): a
+   proxy pool's sticky session when one is faster, otherwise SOCKS5
+   (``socks5h://``, so the tracker's name is resolved at the far end).
 2. **Mirror failover.** ``rutracker.org`` is tried first; when it stops
    answering the next mirror takes over for a cooldown, then the preferred one
    is probed again.
@@ -30,6 +31,7 @@ from typing import Callable
 import requests
 
 from . import config
+from .route import Route, Router
 
 log = logging.getLogger("upstream")
 
@@ -75,7 +77,8 @@ class UpstreamResponse:
 
 
 class Upstream:
-    def __init__(self) -> None:
+    def __init__(self, router: Router | None = None) -> None:
+        self.router = router or Router()
         self.mirrors = list(config.MIRRORS)
         self.canonical_host = config.canonical_host()
         self._foreign_hosts = [host for host in config.mirror_hosts() if host != self.canonical_host]
@@ -93,14 +96,27 @@ class Upstream:
         self._probe_error: str | None = None
 
         self._session_lock = threading.Lock()
-        self.session = self._new_session()
+        # One client per route, so a route's connections never carry another's traffic.
+        self._sessions: dict[str, requests.Session] = {}
         if config.SOCKS5_URL:
             log.info("upstream traffic goes through %s", _redact(config.SOCKS5_URL))
         else:
             log.warning("SOCKS5_URL is empty; upstream traffic goes out directly")
 
+    @property
+    def session(self) -> requests.Session:
+        """The client for the current route."""
+        return self._session_for(self.router.current())
+
+    def _session_for(self, route: Route) -> requests.Session:
+        with self._session_lock:
+            session = self._sessions.get(route.name)
+            if session is None:
+                session = self._sessions[route.name] = self._new_session(route.proxy_url)
+            return session
+
     @staticmethod
-    def _new_session() -> requests.Session:
+    def _new_session(proxy_url: str | None = None) -> requests.Session:
         session = requests.Session()
         session.trust_env = False
         # Cookies are owned by SessionState and passed explicitly on every request.
@@ -108,8 +124,8 @@ class Upstream:
         # cf_clearance shadows every fresh one FlareSolverr hands over and the
         # challenge never clears until the process restarts.
         session.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
-        if config.SOCKS5_URL:
-            session.proxies = {"http": config.SOCKS5_URL, "https": config.SOCKS5_URL}
+        if proxy_url:
+            session.proxies = {"http": proxy_url, "https": proxy_url}
         return session
 
     def reset_connections(self) -> None:
@@ -121,9 +137,15 @@ class Upstream:
         """
         # The old session is not closed: another thread may still be reading from
         # it. Its pool goes away with the last reference.
+        route = self.router.current()
         with self._session_lock:
-            self.session = self._new_session()
+            self._sessions[route.name] = self._new_session(route.proxy_url)
         log.info("upstream connections reset")
+
+    def forget_route(self, route: Route) -> None:
+        """Drop a route's client once traffic has moved off it."""
+        with self._session_lock:
+            self._sessions.pop(route.name, None)
 
     # ------------------------------------------------------------------ mirrors
     @property
@@ -247,16 +269,26 @@ class Upstream:
         cookies: dict[str, str] | None,
     ) -> requests.Response:
         self._be_polite()
-        log.debug("%s %s", method, url)
-        return self.session.request(
-            method,
-            url,
-            headers=headers or {},
-            data=body,
-            cookies=cookies or {},
-            timeout=config.HTTP_TIMEOUT,
-            allow_redirects=False,
-        )
+        route = self.router.current()
+        log.debug("%s %s via %s", method, url, route.name)
+        try:
+            response = self._session_for(route).request(
+                method,
+                url,
+                headers=headers or {},
+                data=body,
+                cookies=cookies or {},
+                timeout=config.HTTP_TIMEOUT,
+                allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            if not self.router.note(route, failed=True) or not route.is_pool:
+                raise
+            # The pool session gave out and the router fell back: try once more there.
+            log.warning("%s %s failed through %s (%s); retrying on %s", method, url, route.name, exc, self.router.current().name)
+            return self._send(method, url, headers, body, cookies)
+        self.router.note(route, elapsed=response.elapsed.total_seconds())
+        return response
 
     def _be_polite(self) -> None:
         if config.REQUEST_DELAY <= 0:
@@ -301,7 +333,7 @@ class Upstream:
                 return self._probe_error
             previous = self._probe_error
             try:
-                self.session.get(
+                self._session_for(self.router.vpn).get(
                     config.HEALTH_PROBE_URL, timeout=config.HEALTH_PROBE_TIMEOUT, allow_redirects=False
                 ).close()
                 self._probe_error = None

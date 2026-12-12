@@ -17,8 +17,9 @@ The proxy:
 * answers ``login.php`` itself, so Prowlarr never authenticates against the
   tracker and **the credentials configured on the Prowlarr indexer are ignored**
   - the ones in this container's environment are what get used;
-* reissues every other request through SOCKS5 against whichever mirror is
-  currently healthy, falling back from rutracker.org to rutracker.net;
+* reissues every other request against whichever mirror is currently healthy,
+  falling back from rutracker.org to rutracker.net, through the current route:
+  the fastest sticky session of a proxy pool, or SOCKS5 (``route.py``);
 * rewrites the mirror's hostname back to rutracker.org in the body, and points
   redirects and cookies back at itself, so every link Prowlarr parses comes back
   through here;
@@ -28,7 +29,7 @@ Everything under ``/forum/`` is the tracker. The rest is local:
 
     GET  /healthz    503 when the SOCKS5 tunnel carries no traffic
     GET  /           what this service is and how it is wired
-    GET  /status     active mirror, session age, last error
+    GET  /status     route, active mirror, session age, last error
     GET  /captcha    the pending login captcha image, when there is one
     POST /login      finish a captcha-blocked login: code=<what the image says>
 """
@@ -42,7 +43,9 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import config
+from . import relay
 from .flaresolverr import FlareSolverr, looks_like_challenge
+from .route import Router
 from .session import CaptchaRequired, LoginFailed, LOGGED_IN_MARKER, RuTrackerSession
 from .upstream import Upstream, UpstreamError
 
@@ -287,6 +290,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self._send_json(
                 200,
                 {
+                    "route": self.server.upstream.router.status(),
                     "upstream": self.server.upstream.status(),
                     "session": self.server.session.status(),
                     "flaresolverr": {
@@ -311,7 +315,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     "endpoints": {
                         "/forum/...": "the tracker itself",
                         "/healthz": "503 when the SOCKS5 tunnel carries no traffic",
-                        "/status": "active mirror, session age, last error",
+                        "/status": "route, active mirror, session age, last error",
                         "/captcha": "pending login captcha image, if any",
                         "POST /login": "finish a captcha-blocked login: code=<value>",
                     },
@@ -431,9 +435,20 @@ class ProxyServer(ThreadingHTTPServer):
 def main() -> None:
     config.setup_logging()
 
-    upstream = Upstream()
+    router = Router()
+    upstream = Upstream(router)
     solver = FlareSolverr()
     session = RuTrackerSession(upstream, solver)
+
+    def switched(previous, current) -> None:
+        # A new browser, so none of its kept-alive tunnels stays on the old route;
+        # the old route's pooled connections go too.
+        solver.destroy()
+        upstream.forget_route(previous)
+
+    router.on_switch(switched)
+    router.start()
+    relay.start(router)
 
     # Logging in can take a browser launch; do not hold up the listener for it.
     threading.Thread(target=_warm_up, args=(session,), daemon=True).start()
