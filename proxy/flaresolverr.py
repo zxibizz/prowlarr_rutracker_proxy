@@ -47,7 +47,10 @@ class ChallengeUnsolved(FlareSolverrError):
 
 
 def _raise_if_unsolved(message: str) -> None:
-    if "solving the challenge" in message.lower():
+    # "net::ERR_TUNNEL_CONNECTION_FAILED" and friends come wrapped in the same
+    # words, but the browser never reached the page: the way out failed, not the
+    # mirror's challenge.
+    if "solving the challenge" in message.lower() and "net::err_" not in message.lower():
         raise ChallengeUnsolved(message)
 
 

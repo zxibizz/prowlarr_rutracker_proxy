@@ -297,7 +297,8 @@ class Router:
         self.last_candidates: list[dict] = []
         self.last_reason = ""
         self._listeners: list[Callable[[Route, Route], None]] = []
-        self.mirror = config.canonical_base()
+        # The mirror probes measure: the one requests actually go to (Upstream sets this).
+        self.mirror_fn: Callable[[], str] = lambda: config.MIRRORS[0]
         # Cleared only while the first pick is being made (see start()).
         self._ready.set()
 
@@ -365,7 +366,7 @@ class Router:
         if not route.is_pool or not route.egress:
             return
         try:
-            ip = self._trace(route, self.mirror)
+            ip = self._trace(route, self.mirror_fn())
         except Exception as exc:  # noqa: BLE001 - counted like a failed request
             log.warning("%s: exit check failed: %s", route.name, exc)
             self.note(route, failed=True)
@@ -444,11 +445,12 @@ class Router:
             candidates.append(keep)
         candidates += [Route.pool() for _ in range(max(0, config.POOL_CANDIDATES))]
         candidates.append(self.vpn)
-        log.info("choosing a route (%s): probing %d candidates anonymously", reason, len(candidates))
+        mirror = self.mirror_fn()
+        log.info("choosing a route (%s): probing %d candidates anonymously on %s", reason, len(candidates), mirror)
 
         def run(route: Route) -> Route:
             try:
-                self._probe(route, self.mirror)
+                self._probe(route, mirror)
             except Exception as exc:  # noqa: BLE001 - a dead candidate is just out
                 route.latency = None
                 route.error = route.error or f"{type(exc).__name__}: {exc}"[:200]
@@ -486,12 +488,11 @@ class Router:
         if not ranked:
             return vpn
         best = ranked[0]
-        if keep is not None and keep.latency is not None and keep.latency <= best.latency + config.ROUTE_KEEP_MARGIN:
-            return keep
-        if best is vpn or not best.is_pool:
-            return vpn
+        # SOCKS5 is the account's usual address: it wins whenever it is about as fast.
         if vpn.latency is not None and vpn.latency <= best.latency + config.ROUTE_KEEP_MARGIN:
             return vpn
+        if keep is not None and keep.latency is not None and keep.latency <= best.latency + config.ROUTE_KEEP_MARGIN:
+            return keep
         return best
 
     def _switch_locked(self, route: Route, reason: str) -> tuple[Route, Route]:

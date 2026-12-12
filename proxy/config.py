@@ -52,9 +52,14 @@ STATE_DIR = _text("STATE_DIR", "/data")
 STATE_PATH = os.path.join(STATE_DIR, "session.json")
 
 # ------------------------------------------------------------------ upstream
-# The first entry is canonical: every other mirror's hostname is rewritten to it
-# on the way back, so Prowlarr only ever sees rutracker.org.
+# Tried in this order. Every mirror's hostname is rewritten to the canonical one
+# (RUTRACKER_CANONICAL, the first mirror by default) on the way back, so
+# Prowlarr only ever sees that one.
 MIRRORS = [url.rstrip("/") for url in _list("RUTRACKER_MIRRORS", "https://rutracker.org,https://rutracker.net")]
+# The name Prowlarr sees in every link (and so in release guids downstream). The
+# first mirror by default; set it to keep the links when the order of MIRRORS -
+# which one is tried first - changes.
+CANONICAL = _text("RUTRACKER_CANONICAL", "").rstrip("/") or MIRRORS[0]
 USERNAME = _text("RUTRACKER_USERNAME", "")
 PASSWORD = os.environ.get("RUTRACKER_PASSWORD", "")
 
@@ -128,11 +133,11 @@ LOG_LEVEL = _text("LOG_LEVEL", "INFO").upper()
 
 
 def canonical_base() -> str:
-    return MIRRORS[0]
+    return CANONICAL
 
 
 def canonical_host() -> str:
-    return MIRRORS[0].split("://", 1)[-1].split("/", 1)[0]
+    return CANONICAL.split("://", 1)[-1].split("/", 1)[0]
 
 
 def mirror_hosts() -> list[str]:

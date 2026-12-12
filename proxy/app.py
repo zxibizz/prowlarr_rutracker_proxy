@@ -53,6 +53,8 @@ log = logging.getLogger("proxy")
 
 MAX_ATTEMPTS = 3
 TORRENT_MAGIC = b"d8:announce"
+# The login form's field: on the login page and in the header of every guest page.
+LOGIN_FORM_MARKER = b'name="login_username"'
 
 # A page Prowlarr's indexer will accept as "logged in" without the tracker ever
 # seeing Prowlarr's credentials.
@@ -160,6 +162,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         pinned_at = 0
         attempts = MAX_ATTEMPTS
         attempt = 0
+        relogged = False
         while attempt < attempts:
             attempt += 1
             clearance_generation = session.clearance_generation
@@ -216,6 +219,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
             if self._needs_relogin(response, target):
                 log.info("session looks expired on %s (attempt %d)", target, attempt)
+                if relogged:
+                    # Logged in a moment ago and still not let in: another login would not help,
+                    # and a burst of them is what gets an account noticed.
+                    log.warning("still not logged in on %s right after a login; not trying again", target)
+                    break
+                relogged = True
                 try:
                     session.relogin(login_generation)
                 except CaptchaRequired as exc:
@@ -254,9 +263,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(target).path
 
         if path.startswith("/forum/dl.php"):
-            # FlareSolverr can never fetch this, so an HTML answer here is always
-            # a lost session or an interstitial rather than a torrent.
-            return response.status == 200 and not response.content.startswith(TORRENT_MAGIC)
+            # Only the login form (or a redirect to it) means the session is gone.
+            # Anything else that is not a torrent is the tracker's own answer -
+            # "Error: attachment data not found" for a topic without one - and
+            # logging in again would not change it.
+            if response.status in (301, 302, 303, 307) and "login.php" in (response.header("Location") or ""):
+                return True
+            if response.status != 200 or response.content.startswith(TORRENT_MAGIC):
+                return False
+            return LOGIN_FORM_MARKER in response.content and LOGGED_IN_MARKER not in response.content
 
         if response.status != 200 or not response.is_html:
             return False

@@ -83,6 +83,7 @@ class UpstreamResponse:
 class Upstream:
     def __init__(self, router: Router | None = None) -> None:
         self.router = router or Router()
+        self.router.mirror_fn = lambda: self.active
         self.mirrors = list(config.MIRRORS)
         self.canonical_host = config.canonical_host()
         self._foreign_hosts = [host for host in config.mirror_hosts() if host != self.canonical_host]
