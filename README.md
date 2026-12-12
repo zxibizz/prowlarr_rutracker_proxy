@@ -61,6 +61,12 @@ If RuTracker demands a captcha, the login stops and says so. Fetch the image fro
 curl -X POST 'http://localhost:8790/login' --data 'code=WHATEVER_IT_SAYS'
 ```
 
+Logins are rationed: two attempts, successful or not, are at least
+`LOGIN_MIN_INTERVAL_SECONDS` apart, and requests that pile up behind a failed
+attempt do not repeat it. Inside the interval a login is refused without
+touching the tracker, and `last_error` in `/status` says when the next one is
+allowed. A captcha answer is your own attempt and is never held back.
+
 ## Mirror failover
 
 `RUTRACKER_MIRRORS` is tried in order; the **canonical** name is
@@ -80,34 +86,46 @@ a decode/encode round trip.
 Redirects and cookies are then pointed back at this service rather than the
 tracker, so a `Location` never sends Prowlarr at the blocked origin.
 
-## Route: SOCKS5 or a proxy pool's sticky session
+## Route: a lease from a proxy pool, SOCKS5 as the fallback
 
 Some address ranges get every page about 20 seconds late (rutracker.org answered
-our VPN exits that way while rutracker.net did not). With `POOL_URL` set to a
-proxy pool that keeps one exit per *sticky session* (the proxy user name), the
-proxy probes a few fresh sessions and SOCKS5 and sends everything through the
-fastest - SOCKS5 whenever it is within `ROUTE_KEEP_MARGIN` of the best.
+our VPN exits that way while rutracker.net did not). With `POOL_API_URL` set,
+the proxy does not pick exits itself: it rents one from the pool. Every
+`LEASE_CHECK_SECONDS` it renews a lease named `LEASE_NAME` through the pool's
+management API (`PUT /sessions/<name>`, bearer token read from
+`API_TOKEN_FILE`), and the pool answers with the exit it holds for that name.
+Everything then goes through `POOL_URL` with the password `egress=<exit>`, so
+every request leaves from that one address. With `POOL_API_URL` empty, or while
+the lease is lost or refused, the SOCKS5 tunnel (`SOCKS5_URL`) carries the
+traffic as before.
 
-The account stays out of it:
+The account stays out of the choice:
 
-* **Probes are anonymous** - a `/cdn-cgi/trace` and the guest front page, no
-  cookies, no credentials, from a client that cannot hold any.
-* **The exit is pinned.** The chosen session then asks the pool for its exit
-  address (password `egress=<ip>`); the pool must refuse rather than move the
-  session to another exit when that proxy dies or idles out. Gateways whose exit
-  changes per connection are dropped by the probe, and the pinned exit is
-  re-checked (anonymously) every `ROUTE_VERIFY_SECONDS`. Any mismatch or two
-  failures in a row fall back to SOCKS5.
-* **It changes rarely.** The pick survives restarts (`route.json`), a good
-  session is kept on re-checks, and a new pool address is taken at most once per
-  `ROUTE_RESELECT_SECONDS`.
+* **The pool probes, anonymously.** It measures `LEASE_PROBE_URL` through the
+  candidates (`LEASE_UPSTREAMS` are the baseline to beat, by
+  `LEASE_PREFER_UPSTREAM_MARGIN`); no cookies or credentials take part.
+* **The exit is kept.** The proxy asks for its last exit back
+  (`prefer_egress`), and the pool refuses rather than silently moving the lease
+  to another address. The lease expires after `LEASE_TTL` without renewal.
+* **It changes rarely.** The pool moves a lease at most once per
+  `LEASE_MIN_SWITCH_SECONDS`, and the proxy accepts at most
+  `LEASE_MAX_SWITCHES_PER_DAY` new exits a day (counted in `lease.json`, which
+  survives restarts); past that it stays on SOCKS5. `ROUTE_FAIL_STREAK` failures
+  in a row through the lease fall back to SOCKS5 at once; `ROUTE_SLOW_STREAK`
+  requests slower than `ROUTE_SLOW_SECONDS` ask the pool for a faster exit.
 
 FlareSolverr's browser must leave from the same address as the requests that
-carry its clearance, but Chrome cannot select a sticky session (it only sends
-proxy credentials after a 407). So the proxy runs a CONNECT relay on
-`RELAY_PORT` - port 443 only, to the mirrors and `RELAY_ALLOWED_HOSTS` only -
-which opens each tunnel through the current route; point
-`FLARESOLVERR_PROXY_URL` at it.
+carry its clearance. Chrome only sends proxy credentials after a `407`, so
+`FLARESOLVERR_PROXY_URL` points at the pool's login port, which asks for them;
+the browser is given the user `LEASE_NAME` and the password `egress=<exit>`.
+On SOCKS5 the browser uses `SOCKS5_URL` as well.
+
+**A new exit drops the clearance, not the login.** A `cf_*` cookie only counts
+from the address that won it, so when the exit changes (another lease exit, or
+lease <-> SOCKS5) the proxy forgets every clearance and throws away the browser
+session, which is bound to the exit it was created on. `bb_session` is kept:
+logging in again from the new address would only show the account to the
+tracker once more.
 
 ## Cloudflare clearance is per-path
 
@@ -179,8 +197,7 @@ Dockerfile                            the proxy image
 tests/                                offline unit tests
 proxy/config.py                       every environment knob, in one place
 proxy/upstream.py                     routing requests, mirror failover, hostname rewriting
-proxy/route.py                        SOCKS5 vs a pool's sticky session: anonymous probes, pinning
-proxy/relay.py                        CONNECT relay that gives FlareSolverr the same route
+proxy/lease.py                        the lease from the pool, SOCKS5 as the fallback
 proxy/session.py                      login, bb_session/cf_clearance, captcha handling
 proxy/flaresolverr.py                 challenge detection and solving
 proxy/app.py                          the listener: routing and local endpoints
@@ -196,7 +213,7 @@ scripts/test_indexer.py               end to end through Prowlarr
 | `/forum/...` | the tracker itself |
 | `GET /healthz` | container healthcheck; 503 when `HEALTH_PROBE_URL` can't be fetched through SOCKS5 |
 | `GET /` | what this service is and how it is wired |
-| `GET /status` | route (exit address, Cloudflare colo, probe results), active mirror, session age, clearance cookies, last error |
+| `GET /status` | route (lease exit and state, switches today), active mirror, session age, clearance cookies, last error |
 | `GET /captcha` | the pending login captcha image, when there is one |
 | `POST /login` | finish a captcha-blocked login: `code=<value>` |
 
@@ -208,18 +225,21 @@ scripts/test_indexer.py               end to end through Prowlarr
 | `SOCKS5_URL` | — | e.g. `socks5h://host:1080`; empty means go direct |
 | `RUTRACKER_MIRRORS` | `https://rutracker.org,https://rutracker.net` | tried in this order |
 | `RUTRACKER_CANONICAL` | first mirror | the host Prowlarr sees in every link |
-| `POOL_URL` | — | proxy pool with sticky sessions, e.g. `http://pool:8080`; empty means SOCKS5 only |
-| `POOL_CANDIDATES` | `6` | fresh sticky sessions probed per selection |
-| `ROUTE_PROBE_TIMEOUT` | `10` | per probe request, in seconds |
-| `ROUTE_SLOW_SECONDS` / `ROUTE_SLOW_STREAK` | `8` / `3` | this many slower requests in a row trigger a re-check |
-| `ROUTE_FAIL_STREAK` | `2` | failures in a row through a pool session before falling back to SOCKS5 |
-| `ROUTE_RESELECT_SECONDS` | `1800` | least time between selections on a pool session, and between two new pool addresses |
-| `ROUTE_RETRY_SECONDS` | `600` | least time between selections while on SOCKS5 |
-| `ROUTE_KEEP_MARGIN` | `1.5` | SOCKS5, then the current session, win while at most this much slower than the best |
-| `ROUTE_VERIFY_SECONDS` | `300` | anonymous re-check of the pinned exit; `0` disables |
-| `RELAY_PORT` | `8791` | CONNECT relay for FlareSolverr (only with `POOL_URL`); `0` disables |
-| `RELAY_ALLOWED_HOSTS` | `rutracker.org,rutracker.net,rutracker.cc,challenges.cloudflare.com` | hosts (and subdomains) the relay tunnels to, port 443 only |
-| `FLARESOLVERR_PROXY_URL` | — | proxy for FlareSolverr's browser, e.g. the relay; empty means `SOCKS5_URL` |
+| `LOGIN_MIN_INTERVAL_SECONDS` | `600` | least time between two login attempts; a captcha answer is exempt |
+| `POOL_URL` | — | the pool's proxy port for traffic, e.g. `http://pool:8080` |
+| `POOL_API_URL` | — | the pool's management API; empty means SOCKS5 only |
+| `API_TOKEN_FILE` | — | file with the bearer token for `POOL_API_URL` (read on every call) |
+| `LEASE_NAME` | `rutracker` | the lease's name, and the proxy user name FlareSolverr's browser sends |
+| `LEASE_CHECK_SECONDS` | `300` | how often the lease is renewed |
+| `LEASE_PROBE_URL` | `https://rutracker.net/forum/index.php` | what the pool measures candidates with (anonymously) |
+| `LEASE_UPSTREAMS` | `awg-nl` | the pool's own upstreams a candidate must beat |
+| `LEASE_PREFER_UPSTREAM_MARGIN` | `1.5` | an upstream wins while at most this much slower than the best |
+| `LEASE_MIN_SWITCH_SECONDS` | `1800` | least time between two exits of the lease |
+| `LEASE_MAX_SWITCHES_PER_DAY` | `4` | new exits accepted per 24 h; past that, SOCKS5 |
+| `LEASE_TTL` | `1800` | the lease expires this long after its last renewal |
+| `ROUTE_FAIL_STREAK` | `2` | failures in a row through the lease before falling back to SOCKS5 |
+| `ROUTE_SLOW_SECONDS` / `ROUTE_SLOW_STREAK` | `8` / `3` | this many slower requests in a row ask the pool for a faster exit |
+| `FLARESOLVERR_PROXY_URL` | — | proxy for FlareSolverr's browser on a lease: the pool's login port (it answers `407`); `SOCKS5_URL` is used otherwise |
 | `FLARESOLVERR_URL` | `http://flaresolverr:8191` | set empty, or `FLARESOLVERR_ENABLED=false`, to disable |
 | `FLARESOLVERR_TIMEOUT_MS` | `60000` | per-solve budget |
 | `FLARESOLVERR_SESSION_TTL_MINUTES` | `30` | `0` launches a fresh browser per solve |
@@ -243,8 +263,9 @@ This service answers **origin-form requests only**; an absolute-form request is
 rejected, so it cannot be used as a forward proxy. It has no authentication,
 though, and anyone who can reach it can search the tracker as your account and
 download torrents through your session. Expose port 8790 only on a network
-Prowlarr and you control, never the public internet. The relay port (8791)
-carries traffic out through the account's route: reachable by FlareSolverr only.
+Prowlarr and you control, never the public internet. The pool's API token
+(`API_TOKEN_FILE`) lets its holder rent and move exits: mount it read-only and
+keep the API off every other network.
 
 A pool of public proxies only ever sees TLS tunnels to port 443 with the
 certificate checked by `requests` and by Chrome, so it learns the hostname and

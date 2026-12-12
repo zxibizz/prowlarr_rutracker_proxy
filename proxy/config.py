@@ -62,6 +62,7 @@ MIRRORS = [url.rstrip("/") for url in _list("RUTRACKER_MIRRORS", "https://rutrac
 CANONICAL = _text("RUTRACKER_CANONICAL", "").rstrip("/") or MIRRORS[0]
 USERNAME = _text("RUTRACKER_USERNAME", "")
 PASSWORD = os.environ.get("RUTRACKER_PASSWORD", "")
+LOGIN_MIN_INTERVAL_SECONDS = _int("LOGIN_MIN_INTERVAL_SECONDS", 600)  # least time between two login attempts (a captcha answer is exempt)
 
 # Empty means "go direct", which is only useful when developing outside a blocked
 # network. socks5h:// resolves DNS at the SOCKS endpoint, which is what you want

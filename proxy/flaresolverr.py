@@ -6,24 +6,31 @@ DDoS-Guard interstitial. Two properties of it shape how it is used here:
 
 * It returns **text**, never bytes. A ``.torrent`` file can therefore never be
   fetched through it, which is why it only ever solves the challenge and hands
-  back cookies - the actual requests stay on the plain SOCKS5 client.
+  back cookies - the actual requests stay on the proxy's own client.
 * The ``cf_clearance`` cookie it wins is bound to the User-Agent the browser
   presented. The two must travel together or the challenge simply comes back.
 
 So the flow is always: request directly, notice an interstitial, solve once,
 re-request directly with the cookie *and* the matching UA.
+
+The clearance also only counts from the address that won it, so the browser
+leaves through the same way out as the requests: on a pool lease, the pool's
+login port pinned to the lease's exit (``egress=<exit>``); otherwise SOCKS5.
 """
 
 from __future__ import annotations
 
 import logging
 import uuid
+from typing import Any, Callable
 
 import requests
 
 from . import config
 
 log = logging.getLogger("flaresolverr")
+
+_CURRENT = object()  # "ask route_fn" - None is a valid route (no route at all)
 
 CHALLENGE_STATUSES = {403, 429, 503}
 CHALLENGE_MARKERS = (
@@ -66,19 +73,50 @@ def looks_like_challenge(status: int, headers: list[tuple[str, str]], body: byte
 
 
 class FlareSolverr:
-    def __init__(self) -> None:
+    """``route_fn`` returns the proxy's current route (``is_pool``, ``exit``); without
+    it the browser always leaves through SOCKS5_URL, as before routes existed."""
+
+    def __init__(self, route_fn: Callable[[], Any] | None = None) -> None:
         self.url = config.FLARESOLVERR_URL
         self.enabled = config.FLARESOLVERR_ENABLED and bool(self.url)
+        self.route_fn = route_fn
         self._session_id: str | None = None
+        # The lease exit the browser session was created on: a clearance only
+        # counts from the address that won it, so a new exit needs a new browser.
+        self._session_exit: str | None = None
         self._http = requests.Session()
         self._http.trust_env = False
 
+    def _route(self) -> Any:
+        if self.route_fn is None:
+            return None
+        try:
+            return self.route_fn()
+        except Exception as exc:  # noqa: BLE001 - fall back to SOCKS5 rather than fail the solve
+            log.warning("could not read the current route: %s", exc)
+            return None
+
+    @staticmethod
+    def _lease_exit(route: Any) -> str | None:
+        """The exit address of a lease route; None for SOCKS5 or no route at all."""
+        if route is None or not getattr(route, "is_pool", False):
+            return None
+        return getattr(route, "exit", None) or None
+
     # FlareSolverr itself is a neighbour on the compose network; only the browser
-    # it drives needs the SOCKS tunnel, which is what this block asks for.
-    def _proxy_block(self) -> dict | None:
-        if config.FLARESOLVERR_PROXY_URL and config.POOL_URL and config.RELAY_PORT > 0:
-            # The relay (it only runs with a pool): the browser leaves through the proxy's current route.
-            return {"url": config.FLARESOLVERR_PROXY_URL}
+    # it drives needs a way out, which is what this block asks for.
+    def _proxy_block(self, route: Any = _CURRENT) -> dict | None:
+        if route is _CURRENT:
+            route = self._route()
+        exit_ip = self._lease_exit(route)
+        if exit_ip and config.FLARESOLVERR_PROXY_URL:
+            # The pool's login port: the password pins the browser to the lease's
+            # exit, so it shows the tracker the same address as the requests do.
+            return {
+                "url": config.FLARESOLVERR_PROXY_URL,
+                "username": getattr(config, "LEASE_NAME", "rutracker"),
+                "password": f"egress={exit_ip}",
+            }
         if not config.SOCKS5_URL:
             return None
         # Chrome's --proxy-server has no socks5h scheme and fails the whole
@@ -106,16 +144,26 @@ class FlareSolverr:
             raise FlareSolverrError(message)
         return body
 
-    def _ensure_session(self) -> str | None:
-        """A reused browser session turns 'launch Chrome per solve' into 'reuse a tab'."""
+    def _ensure_session(self, route: Any = _CURRENT) -> str | None:
+        """A reused browser session turns 'launch Chrome per solve' into 'reuse a tab'.
+
+        The session is bound to the lease exit it was created on; when the exit
+        has changed since (a switch raced the solve), it is replaced.
+        """
         if config.FLARESOLVERR_SESSION_TTL_MINUTES <= 0:
             return None
+        if route is _CURRENT:
+            route = self._route()
+        exit_ip = self._lease_exit(route)
+        if self._session_id and self.route_fn is not None and exit_ip != self._session_exit:
+            log.info("the exit changed (%s -> %s); replacing the FlareSolverr session", self._session_exit, exit_ip)
+            self.destroy()
         if self._session_id:
             return self._session_id
 
         session_id = f"rutracker-{uuid.uuid4().hex[:8]}"
         payload: dict = {"cmd": "sessions.create", "session": session_id}
-        proxy = self._proxy_block()
+        proxy = self._proxy_block(route)
         if proxy:
             payload["proxy"] = proxy
         try:
@@ -124,6 +172,7 @@ class FlareSolverr:
             log.warning("could not create a FlareSolverr session: %s", exc)
             return None
         self._session_id = session_id
+        self._session_exit = exit_ip
         log.info("created FlareSolverr session %s", session_id)
         return session_id
 
@@ -138,12 +187,13 @@ class FlareSolverr:
             "maxTimeout": config.FLARESOLVERR_TIMEOUT_MS,
             "returnOnlyCookies": True,
         }
-        session_id = self._ensure_session()
+        route = self._route()
+        session_id = self._ensure_session(route)
         if session_id:
             payload["session"] = session_id
             payload["session_ttl_minutes"] = config.FLARESOLVERR_SESSION_TTL_MINUTES
         else:
-            proxy = self._proxy_block()
+            proxy = self._proxy_block(route)
             if proxy:
                 payload["proxy"] = proxy
 
@@ -162,9 +212,10 @@ class FlareSolverr:
             # A stale session id is the usual cause; drop it and try once without.
             log.warning("retrying without the FlareSolverr session")
             self._session_id = None
+            self._session_exit = None
             payload.pop("session", None)
             payload.pop("session_ttl_minutes", None)
-            proxy = self._proxy_block()
+            proxy = self._proxy_block(route)
             if proxy:
                 payload["proxy"] = proxy
             body = self._post(payload)
@@ -187,3 +238,4 @@ class FlareSolverr:
         except Exception as exc:  # noqa: BLE001 - shutdown path, nothing to recover
             log.debug("could not destroy FlareSolverr session: %s", exc)
         self._session_id = None
+        self._session_exit = None

@@ -80,6 +80,9 @@ class RuTrackerSession:
         self._clearance_lock = threading.Lock()
         self._generation = 0
         self._clearance_generation = 0
+        # time.monotonic() of the last login attempt, successful or not; 0 = none yet.
+        self._last_login_attempt = 0.0
+        self._last_login_failure = ""
         # The mirror the current clearance was won on.
         self.clearance_mirror: str | None = None
 
@@ -227,6 +230,22 @@ class RuTrackerSession:
             self._save()
             return mirror
 
+    def forget_clearance(self) -> None:
+        """Drop every clearance: they only count from the address that won them.
+
+        Called when the way out changes (another lease exit, or lease <-> SOCKS5).
+        The login (``bb_session``) and the User-Agent stay - logging in again from
+        the new address would only show the account to the tracker once more.
+        """
+        with self._clearance_lock:
+            if not self.cf_cookies and not self.cf_by_mirror and self.clearance_mirror is None:
+                return
+            self.cf_cookies = {}
+            self.cf_by_mirror = {}
+            self.clearance_mirror = None
+            self._save()
+        log.info("the exit changed; dropped the Cloudflare clearance")
+
     # ------------------------------------------------------------------ login
     def ensure(self) -> None:
         if self.bb_session:
@@ -241,12 +260,43 @@ class RuTrackerSession:
 
         One Prowlarr search fans out into several ``f=`` chunk requests, so without
         this the first expiry would start a login per chunk.
+
+        Every attempt, whatever its outcome, moves the generation on, so callers that
+        queued behind a failed one do not repeat it; and two attempts are at least
+        LOGIN_MIN_INTERVAL_SECONDS apart - a burst of logins, failed ones above all,
+        is what gets an account noticed. A captcha answer is the owner's own
+        attempt and is not limited.
         """
         with self._login_lock:
             if seen_generation is not None and seen_generation != self._generation:
                 return
-            self._login(captcha_code)
-            self._generation += 1
+            if not captcha_code and self._last_login_attempt:
+                since = time.monotonic() - self._last_login_attempt
+                wait = config.LOGIN_MIN_INTERVAL_SECONDS - since
+                if wait > 0:
+                    if self.pending_captcha:
+                        # Still waiting for the owner; keep pointing at the captcha.
+                        raise CaptchaRequired(
+                            "RuTracker is asking for a captcha; open /captcha and POST the code to /login"
+                        )
+                    self.last_error = (
+                        f"login held back: the last attempt was {since:.0f}s ago, "
+                        f"the next one is allowed in {wait:.0f}s (LOGIN_MIN_INTERVAL_SECONDS)"
+                    )
+                    if self._last_login_failure:
+                        self.last_error += f"; it failed with: {self._last_login_failure}"
+                    log.warning("%s", self.last_error)
+                    raise LoginFailed(self.last_error)
+            self._last_login_attempt = time.monotonic()
+            try:
+                self._login(captcha_code)
+            except Exception as exc:
+                self._last_login_failure = str(exc) or type(exc).__name__
+                raise
+            else:
+                self._last_login_failure = ""
+            finally:
+                self._generation += 1
 
     def _login(self, captcha_code: str | None = None, attempt: int = 1) -> None:
         if not config.USERNAME or not config.PASSWORD:

@@ -1,0 +1,232 @@
+"""FlareSolverr on a pool lease, clearance reset on a new exit, and the login rate limit."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+
+os.environ.setdefault("RUTRACKER_MIRRORS", "https://rutracker.org,https://rutracker.net")
+os.environ.setdefault("SOCKS5_URL", "")
+
+from proxy import config  # noqa: E402
+from proxy.flaresolverr import FlareSolverr  # noqa: E402
+from proxy.session import CaptchaRequired, LoginFailed, RuTrackerSession  # noqa: E402
+from proxy.upstream import Upstream  # noqa: E402
+
+POOL_LOGIN_PORT = "http://pool.test:8082"
+
+
+def lease(exit_ip: str | None) -> SimpleNamespace:
+    return SimpleNamespace(name=f"lease:{exit_ip}", is_pool=True, exit=exit_ip, proxy_url="http://pool.test:8080")
+
+
+SOCKS = SimpleNamespace(name="socks5", is_pool=False, exit=None, proxy_url="socks5h://tunnel.test:1080")
+
+
+class ConfigCase(unittest.TestCase):
+    def override(self, **values) -> None:
+        for name, value in values.items():
+            had = hasattr(config, name)
+            original = getattr(config, name, None)
+            setattr(config, name, value)
+            if had:
+                self.addCleanup(setattr, config, name, original)
+            else:
+                self.addCleanup(delattr, config, name)
+
+
+class ProxyBlockTest(ConfigCase):
+    def setUp(self) -> None:
+        self.override(FLARESOLVERR_PROXY_URL=POOL_LOGIN_PORT, SOCKS5_URL="socks5h://tunnel.test:1080")
+
+    def test_lease_route_uses_the_pool_login_port(self) -> None:
+        self.override(LEASE_NAME="rt-test")
+        solver = FlareSolverr(route_fn=lambda: lease("203.0.113.7"))
+        self.assertEqual(
+            solver._proxy_block(),
+            {"url": POOL_LOGIN_PORT, "username": "rt-test", "password": "egress=203.0.113.7"},
+        )
+
+    def test_lease_name_defaults_to_rutracker(self) -> None:
+        if hasattr(config, "LEASE_NAME"):
+            self.override(LEASE_NAME="rutracker")
+        solver = FlareSolverr(route_fn=lambda: lease("203.0.113.7"))
+        self.assertEqual(solver._proxy_block()["username"], "rutracker")
+
+    def test_socks_route_uses_socks5(self) -> None:
+        solver = FlareSolverr(route_fn=lambda: SOCKS)
+        self.assertEqual(solver._proxy_block(), {"url": "socks5://tunnel.test:1080"})
+
+    def test_lease_without_an_exit_or_a_login_port_falls_back_to_socks5(self) -> None:
+        self.assertEqual(FlareSolverr(route_fn=lambda: lease(None))._proxy_block(), {"url": "socks5://tunnel.test:1080"})
+        self.override(FLARESOLVERR_PROXY_URL="")
+        self.assertEqual(
+            FlareSolverr(route_fn=lambda: lease("203.0.113.7"))._proxy_block(), {"url": "socks5://tunnel.test:1080"}
+        )
+
+    def test_without_route_fn_it_is_socks5_as_before(self) -> None:
+        self.assertEqual(FlareSolverr()._proxy_block(), {"url": "socks5://tunnel.test:1080"})
+        self.override(SOCKS5_URL="")
+        self.assertIsNone(FlareSolverr()._proxy_block())
+
+
+class SessionPerExitTest(ConfigCase):
+    def setUp(self) -> None:
+        self.override(
+            FLARESOLVERR_PROXY_URL=POOL_LOGIN_PORT,
+            SOCKS5_URL="socks5h://tunnel.test:1080",
+            FLARESOLVERR_URL="http://flaresolverr.test:8191",
+            FLARESOLVERR_ENABLED=True,
+            FLARESOLVERR_SESSION_TTL_MINUTES=30,
+        )
+        self.route = lease("203.0.113.7")
+        self.posts: list[dict] = []
+
+    def solver(self, route_fn) -> FlareSolverr:
+        solver = FlareSolverr(route_fn=route_fn)
+
+        def post(payload: dict) -> dict:
+            self.posts.append(payload)
+            return {"status": "ok", "solution": {"cookies": [{"name": "cf_clearance", "value": "x"}], "userAgent": "UA"}}
+
+        solver._post = post
+        return solver
+
+    def commands(self) -> list[str]:
+        return [payload["cmd"] for payload in self.posts]
+
+    def test_a_new_exit_gets_a_new_browser_session(self) -> None:
+        solver = self.solver(lambda: self.route)
+        solver.solve("https://rutracker.org/forum/index.php")
+        first = solver._session_id
+        self.assertEqual(self.posts[0]["proxy"]["password"], "egress=203.0.113.7")
+
+        solver.solve("https://rutracker.org/forum/index.php")
+        self.assertEqual(self.commands(), ["sessions.create", "request.get", "request.get"])
+
+        self.route = lease("198.51.100.9")
+        solver.solve("https://rutracker.org/forum/index.php")
+        self.assertEqual(
+            self.commands()[3:], ["sessions.destroy", "sessions.create", "request.get"]
+        )
+        self.assertEqual(self.posts[3]["session"], first)
+        self.assertNotEqual(solver._session_id, first)
+        self.assertEqual(self.posts[4]["proxy"]["password"], "egress=198.51.100.9")
+        self.assertEqual(self.posts[5]["session"], solver._session_id)
+
+    def test_lease_to_socks5_also_replaces_the_session(self) -> None:
+        solver = self.solver(lambda: self.route)
+        solver.solve("https://rutracker.org/forum/index.php")
+        self.route = SOCKS
+        solver.solve("https://rutracker.org/forum/index.php")
+        self.assertEqual(self.commands(), ["sessions.create", "request.get", "sessions.destroy", "sessions.create", "request.get"])
+        self.assertEqual(self.posts[3]["proxy"], {"url": "socks5://tunnel.test:1080"})
+
+    def test_without_route_fn_the_session_is_kept(self) -> None:
+        solver = self.solver(None)
+        solver.solve("https://rutracker.org/forum/index.php")
+        solver.solve("https://rutracker.org/forum/index.php")
+        self.assertEqual(self.commands(), ["sessions.create", "request.get", "request.get"])
+        self.assertEqual(self.posts[0]["proxy"], {"url": "socks5://tunnel.test:1080"})
+
+
+class SessionCase(ConfigCase):
+    def make_session(self) -> RuTrackerSession:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.override(USERNAME="user", PASSWORD="pw", STATE_PATH=os.path.join(tmp.name, "session.json"))
+        return RuTrackerSession(Upstream(), SimpleNamespace(solve=None, destroy=lambda: None))
+
+
+class ForgetClearanceTest(SessionCase):
+    def test_drops_clearance_and_keeps_the_login(self) -> None:
+        session = self.make_session()
+        session.bb_session = "bb"
+        session.user_agent = "UA/1"
+        session.cf_cookies = {"cf_clearance": "c"}
+        session.cf_by_mirror = {"https://rutracker.org": {"cf_clearance": "c"}}
+        session.clearance_mirror = "https://rutracker.org"
+
+        session.forget_clearance()
+
+        self.assertEqual((session.cf_cookies, session.cf_by_mirror, session.clearance_mirror), ({}, {}, None))
+        self.assertEqual((session.bb_session, session.user_agent), ("bb", "UA/1"))
+        with open(config.STATE_PATH, encoding="utf-8") as handle:
+            state = json.load(handle)
+        self.assertEqual(state["bb_session"], "bb")
+        self.assertEqual(state["user_agent"], "UA/1")
+        self.assertEqual((state["cf_cookies"], state["cf_by_mirror"], state["clearance_mirror"]), ({}, {}, None))
+
+
+class LoginRateTest(SessionCase):
+    def setUp(self) -> None:
+        self.override(LOGIN_MIN_INTERVAL_SECONDS=600)
+        self.session = self.make_session()
+        self.calls: list[str | None] = []
+        self.outcome: Exception | None = LoginFailed("login rejected")
+
+        def login(captcha_code: str | None = None, attempt: int = 1) -> None:
+            self.calls.append(captcha_code)
+            if self.outcome is not None:
+                raise self.outcome
+            self.session.bb_session = "bb"
+
+        def no_network(*args, **kwargs):
+            raise AssertionError("a held-back login must not touch the network")
+
+        self.session._login = login
+        self.session.upstream.request = no_network
+
+    def test_a_failed_login_moves_the_generation(self) -> None:
+        seen = self.session.generation
+        with self.assertRaises(LoginFailed):
+            self.session.relogin(seen)
+        self.assertEqual(self.session.generation, seen + 1)
+        # A caller that queued behind the failed attempt does not repeat it.
+        self.session.relogin(seen)
+        self.assertEqual(self.calls, [None])
+
+    def test_a_second_attempt_within_the_interval_is_held_back(self) -> None:
+        with self.assertRaises(LoginFailed):
+            self.session.relogin()
+        with self.assertRaises(LoginFailed) as caught:
+            self.session.relogin(self.session.generation)
+        self.assertEqual(self.calls, [None])
+        self.assertIn("LOGIN_MIN_INTERVAL_SECONDS", self.session.last_error)
+        self.assertIn("login rejected", self.session.last_error)
+        self.assertEqual(str(caught.exception), self.session.last_error)
+
+    def test_a_success_also_starts_the_interval(self) -> None:
+        self.outcome = None
+        self.session.relogin()
+        with self.assertRaises(LoginFailed):
+            self.session.relogin()
+        self.assertEqual(self.calls, [None])
+
+    def test_after_the_interval_the_next_attempt_goes_through(self) -> None:
+        with self.assertRaises(LoginFailed):
+            self.session.relogin()
+        self.session._last_login_attempt -= 601
+        self.outcome = None
+        self.session.relogin()
+        self.assertEqual(self.calls, [None, None])
+        self.assertEqual(self.session.bb_session, "bb")
+
+    def test_a_captcha_answer_is_not_limited(self) -> None:
+        self.outcome = CaptchaRequired("captcha")
+        with self.assertRaises(CaptchaRequired):
+            self.session.relogin()
+        self.session.pending_captcha = {"cap_sid": "s"}
+        # Automatic attempts keep pointing at the captcha without asking again.
+        with self.assertRaises(CaptchaRequired):
+            self.session.relogin()
+        self.outcome = None
+        self.session.relogin(captcha_code="1234")
+        self.assertEqual(self.calls, [None, "1234"])
+
+
+if __name__ == "__main__":
+    unittest.main()
