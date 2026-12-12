@@ -34,7 +34,7 @@ class CanonicalTest(_Override):
         self.assertEqual(config.canonical_host(), "rutracker.org")
         self.assertEqual(up.rewrite_bytes(b"https://rutracker.net/forum/viewtopic.php?t=1"),
                          b"https://rutracker.org/forum/viewtopic.php?t=1")
-        # the probes measure the mirror requests go to
+        # the router is told the mirror requests go to
         self.assertEqual(up.router.mirror_fn(), NET)
 
     def test_default_canonical_is_the_first_mirror(self) -> None:
@@ -113,18 +113,6 @@ class BrowserNetworkErrorTest(unittest.TestCase):
         _raise_if_unsolved("Error solving the challenge. Message: unknown error: net::ERR_TUNNEL_CONNECTION_FAILED")
         with self.assertRaises(ChallengeUnsolved):
             _raise_if_unsolved("Error: Error solving the challenge. Timeout after 60.0 seconds.")
-
-
-class PreferSocksTest(_Override):
-    def test_socks5_wins_when_about_as_fast_even_over_the_current_session(self) -> None:
-        from proxy.route import Route, Router
-
-        self.override(POOL_URL="http://pool.test:8080", ROUTE_KEEP_MARGIN=1.5)
-        vpn = Route.vpn()
-        vpn.latency = 0.3
-        keep = Route.pool("rt-keep", egress="1.2.3.4")
-        keep.latency, keep.exit_ip = 0.25, "1.2.3.4"
-        self.assertIs(Router._choose([keep, vpn], keep), vpn)
 
 
 if __name__ == "__main__":

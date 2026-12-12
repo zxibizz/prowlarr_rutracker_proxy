@@ -4,9 +4,9 @@
 Everything that leaves this container for the tracker goes through here. Three
 things happen on the way:
 
-1. **Route.** Requests go through the current route (see ``route.py``): a
-   proxy pool's sticky session when one is faster, otherwise SOCKS5
-   (``socks5h://``, so the tracker's name is resolved at the far end).
+1. **Route.** Requests go through the current route (see ``lease.py``): the
+   exit of a proxy pool lease, otherwise SOCKS5 (``socks5h://``, so the
+   tracker's name is resolved at the far end).
 2. **Mirror failover.** ``rutracker.org`` is tried first; when it stops
    answering the next mirror takes over for a cooldown, then the preferred one
    is probed again.
@@ -31,7 +31,7 @@ from typing import Callable
 import requests
 
 from . import config
-from .route import Route, Router
+from .lease import Route, Router
 
 log = logging.getLogger("upstream")
 
@@ -57,7 +57,7 @@ class UpstreamError(Exception):
 
 
 class RouteFailed(UpstreamError):
-    """The pool session failed: the route's fault, so no mirror is blamed for it."""
+    """The lease route failed: the route's fault, so no mirror is blamed for it."""
 
 
 class UpstreamResponse:
@@ -295,7 +295,7 @@ class Upstream:
                 raise
             # Moved off it by this failure or meanwhile by another request: either way not this route.
             if (switched or route is not self.router.current()) and method in ("GET", "HEAD"):
-                # The pool session gave out and the router fell back: try once more there.
+                # The lease route gave out and the router fell back: try once more there.
                 log.warning("%s %s failed through %s (%s); retrying on %s", method, url, route.name, exc, self.router.current().name)
                 return self._send(method, url, headers, body, cookies)
             # Not the mirror's fault, so not counted against it; a POST (a login) is not resent

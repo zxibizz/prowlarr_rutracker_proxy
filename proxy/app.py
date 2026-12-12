@@ -19,7 +19,7 @@ The proxy:
   - the ones in this container's environment are what get used;
 * reissues every other request against whichever mirror is currently healthy,
   falling back from rutracker.org to rutracker.net, through the current route:
-  the fastest sticky session of a proxy pool, or SOCKS5 (``route.py``);
+  the exit of a proxy pool lease, or SOCKS5 (``lease.py``);
 * rewrites the mirror's hostname back to rutracker.org in the body, and points
   redirects and cookies back at itself, so every link Prowlarr parses comes back
   through here;
@@ -43,9 +43,8 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import config
-from . import relay
 from .flaresolverr import FlareSolverr, looks_like_challenge
-from .route import Router
+from .lease import Router
 from .session import CaptchaRequired, LoginFailed, LOGGED_IN_MARKER, RuTrackerSession
 from .upstream import Upstream, UpstreamError
 
@@ -452,18 +451,19 @@ def main() -> None:
 
     router = Router()
     upstream = Upstream(router)
-    solver = FlareSolverr()
+    solver = FlareSolverr(route_fn=router.current)
     session = RuTrackerSession(upstream, solver)
 
     def switched(previous, current) -> None:
         # A new browser, so none of its kept-alive tunnels stays on the old route;
-        # the old route's pooled connections go too.
+        # the old route's pooled connections go too, and so does the clearance,
+        # which is only good from the address that earned it.
         solver.destroy()
         upstream.forget_route(previous)
+        session.forget_clearance()
 
     router.on_switch(switched)
     router.start()
-    relay.start(router)
 
     # Logging in can take a browser launch; do not hold up the listener for it.
     threading.Thread(target=_warm_up, args=(session,), daemon=True).start()

@@ -81,41 +81,38 @@ HEALTH_PROBE_TIMEOUT = _float("HEALTH_PROBE_TIMEOUT", 5.0)
 HEALTH_PROBE_CACHE_SECONDS = 15.0
 
 # ------------------------------------------------------------------ route
-# A proxy pool with sticky sessions (``http://<session>@host:port`` keeps one exit
-# per session name). When set, the fastest of POOL_CANDIDATES sticky sessions is
-# picked by anonymous probes and used for everything; the SOCKS5 tunnel above is
-# the fallback. Empty means the SOCKS5 tunnel only.
+# A proxy pool with session leases. With POOL_API_URL set, the pool picks an exit
+# for the lease LEASE_NAME and traffic goes through POOL_URL under that name,
+# pinned to the exit; the SOCKS5 tunnel above is the fallback. An empty
+# POOL_API_URL means the SOCKS5 tunnel only.
 POOL_URL = _text("POOL_URL", "").rstrip("/")
-POOL_CANDIDATES = _int("POOL_CANDIDATES", 6)
-# Per request of a probe (connect, then waiting for the answer).
-ROUTE_PROBE_TIMEOUT = _float("ROUTE_PROBE_TIMEOUT", 10.0)
+POOL_API_URL = _text("POOL_API_URL", "").rstrip("/")
+# A file with the pool API's bearer token; read on every request to the API.
+API_TOKEN_FILE = _text("API_TOKEN_FILE", "")
+LEASE_NAME = _text("LEASE_NAME", "rutracker")
+# What an exit must reach; the pool asks for it anonymously.
+LEASE_PROBE_URL = _text("LEASE_PROBE_URL", "https://rutracker.net/forum/index.php")
+# VPN exits of the pool that may be the lease's exit, and how much slower than the
+# fastest proxy (seconds) they may be and still win.
+LEASE_UPSTREAMS = _list("LEASE_UPSTREAMS", "awg-nl")
+LEASE_PREFER_UPSTREAM_MARGIN = _float("LEASE_PREFER_UPSTREAM_MARGIN", 1.5)
+# Every change of exit shows the account to the tracker from another address.
+LEASE_MIN_SWITCH_SECONDS = _int("LEASE_MIN_SWITCH_SECONDS", 1800)
+LEASE_MAX_SWITCHES_PER_DAY = _int("LEASE_MAX_SWITCHES_PER_DAY", 4)
+# Seconds the pool keeps the lease without a request to its API.
+LEASE_TTL = _int("LEASE_TTL", 1800)
+LEASE_CHECK_SECONDS = _float("LEASE_CHECK_SECONDS", 300.0)
 # A request slower than this counts towards ROUTE_SLOW_STREAK.
 ROUTE_SLOW_SECONDS = _float("ROUTE_SLOW_SECONDS", 8.0)
 ROUTE_SLOW_STREAK = _int("ROUTE_SLOW_STREAK", 3)
-# This many failed requests in a row through a pool session fall back to SOCKS5.
+# This many failed requests in a row through the lease fall back to SOCKS5.
 ROUTE_FAIL_STREAK = _int("ROUTE_FAIL_STREAK", 2)
-# The least time between two selections: every switch to a pool session shows
-# the account to the tracker from another address.
-ROUTE_RESELECT_SECONDS = _float("ROUTE_RESELECT_SECONDS", 1800.0)
-# The same while on the SOCKS5 fallback, which is the account's usual address.
-ROUTE_RETRY_SECONDS = _float("ROUTE_RETRY_SECONDS", 600.0)
-# The current session is kept while it is at most this much slower than the best.
-ROUTE_KEEP_MARGIN = _float("ROUTE_KEEP_MARGIN", 1.5)
-# How often the current pool session's exit address is re-checked (anonymously); 0 disables.
-ROUTE_VERIFY_SECONDS = _float("ROUTE_VERIFY_SECONDS", 300.0)
-ROUTE_PATH = os.path.join(STATE_DIR, "route.json")
-
-# A CONNECT relay for FlareSolverr's browser, so it leaves through the same route
-# (and so the same address) as the requests that use its clearance. 0 disables it.
-RELAY_PORT = _int("RELAY_PORT", 8791)
-# Hosts the relay tunnels to, on port 443 only: a host matches itself and its
-# subdomains. The mirrors are always allowed.
-RELAY_ALLOWED_HOSTS = _list("RELAY_ALLOWED_HOSTS", "rutracker.org,rutracker.net,rutracker.cc,challenges.cloudflare.com")
+LEASE_STATE_PATH = os.path.join(STATE_DIR, "lease.json")
 
 # ------------------------------------------------------------------ flaresolverr
 FLARESOLVERR_URL = _text("FLARESOLVERR_URL", "http://flaresolverr:8191").rstrip("/")
 # The proxy FlareSolverr's browser is given; empty means SOCKS5_URL. Point it at
-# the relay above when a pool is in use.
+# the pool's port for browsers (the one that answers 407) when a pool is in use.
 FLARESOLVERR_PROXY_URL = _text("FLARESOLVERR_PROXY_URL", "")
 FLARESOLVERR_TIMEOUT_MS = _int("FLARESOLVERR_TIMEOUT_MS", 60000)
 FLARESOLVERR_SESSION_TTL_MINUTES = _int("FLARESOLVERR_SESSION_TTL_MINUTES", 30)
