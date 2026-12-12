@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 
@@ -226,6 +227,69 @@ class LoginRateTest(SessionCase):
         self.outcome = None
         self.session.relogin(captcha_code="1234")
         self.assertEqual(self.calls, [None, "1234"])
+
+
+class LoginRateAcrossRestartsTest(SessionCase):
+    def setUp(self) -> None:
+        self.override(LOGIN_MIN_INTERVAL_SECONDS=600)
+        self.first = self.make_session()
+        self.calls = 0
+
+    def reopen(self) -> RuTrackerSession:
+        """A new process on the same state file."""
+        session = RuTrackerSession(Upstream(), SimpleNamespace(solve=None, destroy=lambda: None))
+
+        def login(captcha_code: str | None = None, attempt: int = 1) -> None:
+            self.calls += 1
+            raise LoginFailed("login rejected")
+
+        session._login = login
+        return session
+
+    def write_attempt(self, when) -> None:
+        with open(config.STATE_PATH, encoding="utf-8") as handle:
+            state = json.load(handle)
+        state["last_login_attempt"] = when
+        with open(config.STATE_PATH, "w", encoding="utf-8") as handle:
+            json.dump(state, handle)
+
+    def test_the_interval_survives_a_restart(self) -> None:
+        session = self.reopen()
+        with self.assertRaises(LoginFailed):
+            session.relogin()
+        self.assertEqual(self.calls, 1)
+        with open(config.STATE_PATH, encoding="utf-8") as handle:
+            self.assertAlmostEqual(json.load(handle)["last_login_attempt"], time.time(), delta=5)
+
+        restarted = self.reopen()
+        with self.assertRaises(LoginFailed):
+            restarted.relogin()
+        self.assertEqual(self.calls, 1)
+        self.assertIn("LOGIN_MIN_INTERVAL_SECONDS", restarted.last_error)
+
+    def test_an_old_attempt_does_not_hold_back(self) -> None:
+        self.first._save()
+        self.write_attempt(time.time() - 601)
+        with self.assertRaises(LoginFailed):
+            self.reopen().relogin()
+        self.assertEqual(self.calls, 1)
+
+    def test_an_attempt_from_the_future_counts_as_now(self) -> None:
+        self.first._save()
+        self.write_attempt(time.time() + 86400)
+        session = self.reopen()
+        self.assertLessEqual(session._last_login_attempt, time.time())
+        with self.assertRaises(LoginFailed) as caught:
+            session.relogin()
+        self.assertEqual(self.calls, 0)
+        self.assertIn("allowed in 6", str(caught.exception))  # about 600 s, not a day
+
+    def test_a_missing_or_bad_value_allows_a_login(self) -> None:
+        self.first._save()
+        self.write_attempt("garbage")
+        with self.assertRaises(LoginFailed):
+            self.reopen().relogin()
+        self.assertEqual(self.calls, 1)
 
 
 if __name__ == "__main__":

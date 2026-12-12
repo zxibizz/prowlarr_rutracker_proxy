@@ -80,7 +80,8 @@ class RuTrackerSession:
         self._clearance_lock = threading.Lock()
         self._generation = 0
         self._clearance_generation = 0
-        # time.monotonic() of the last login attempt, successful or not; 0 = none yet.
+        # Wall-clock time of the last login attempt, successful or not; 0 = none yet.
+        # Persisted, so LOGIN_MIN_INTERVAL_SECONDS also holds across restarts.
         self._last_login_attempt = 0.0
         self._last_login_failure = ""
         # The mirror the current clearance was won on.
@@ -104,6 +105,12 @@ class RuTrackerSession:
         self.cf_by_mirror = state.get("cf_by_mirror") or {}
         self.user_agent = state.get("user_agent") or config.DEFAULT_USER_AGENT
         self.updated_at = state.get("updated_at") or 0.0
+        try:
+            last_attempt = float(state.get("last_login_attempt") or 0.0)
+        except (TypeError, ValueError):
+            last_attempt = 0.0
+        # An attempt "from the future" (a clock that was ahead) counts as just now.
+        self._last_login_attempt = min(last_attempt, time.time()) if last_attempt > 0 else 0.0
         if self.cf_cookies:
             self.clearance_mirror = state.get("clearance_mirror") or None
             if not self.cf_by_mirror:
@@ -123,6 +130,7 @@ class RuTrackerSession:
             "updated_at": self.updated_at,
             "mirror": self.upstream.active,
             "clearance_mirror": self.clearance_mirror,
+            "last_login_attempt": self._last_login_attempt,
         }
         os.makedirs(os.path.dirname(config.STATE_PATH), exist_ok=True)
         tmp = config.STATE_PATH + ".tmp"
@@ -271,7 +279,10 @@ class RuTrackerSession:
             if seen_generation is not None and seen_generation != self._generation:
                 return
             if not captcha_code and self._last_login_attempt:
-                since = time.monotonic() - self._last_login_attempt
+                now = time.time()
+                if self._last_login_attempt > now:
+                    self._last_login_attempt = now  # the clock went back
+                since = now - self._last_login_attempt
                 wait = config.LOGIN_MIN_INTERVAL_SECONDS - since
                 if wait > 0:
                     if self.pending_captcha:
@@ -287,7 +298,12 @@ class RuTrackerSession:
                         self.last_error += f"; it failed with: {self._last_login_failure}"
                     log.warning("%s", self.last_error)
                     raise LoginFailed(self.last_error)
-            self._last_login_attempt = time.monotonic()
+            self._last_login_attempt = time.time()
+            try:
+                # Before the attempt: a crash halfway through it still counts.
+                self._save()
+            except OSError as exc:
+                log.warning("could not record the login attempt: %s", exc)
             try:
                 self._login(captcha_code)
             except Exception as exc:

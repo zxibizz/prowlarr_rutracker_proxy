@@ -62,7 +62,8 @@ curl -X POST 'http://localhost:8790/login' --data 'code=WHATEVER_IT_SAYS'
 ```
 
 Logins are rationed: two attempts, successful or not, are at least
-`LOGIN_MIN_INTERVAL_SECONDS` apart, and requests that pile up behind a failed
+`LOGIN_MIN_INTERVAL_SECONDS` apart (the last attempt is kept in
+`session.json`, so the interval holds across restarts), and requests that pile up behind a failed
 attempt do not repeat it. Inside the interval a login is refused without
 touching the tracker, and `last_error` in `/status` says when the next one is
 allowed. A captcha answer is your own attempt and is never held back.
