@@ -63,7 +63,10 @@ curl -X POST 'http://localhost:8790/login' --data 'code=WHATEVER_IT_SAYS'
 
 ## Mirror failover
 
-`RUTRACKER_MIRRORS` is tried in order and the **first entry is canonical**. When
+`RUTRACKER_MIRRORS` is tried in order; the **canonical** name is
+`RUTRACKER_CANONICAL`, the first mirror by default. Set it to keep the links
+Prowlarr sees (and the release guids built from them downstream) when you change
+which mirror is tried first. When
 a mirror fails `MIRROR_FAIL_THRESHOLD` times in a row the next takes over, and
 the preferred one is probed again after `MIRROR_RECHECK_SECONDS`.
 
@@ -76,6 +79,35 @@ a decode/encode round trip.
 
 Redirects and cookies are then pointed back at this service rather than the
 tracker, so a `Location` never sends Prowlarr at the blocked origin.
+
+## Route: SOCKS5 or a proxy pool's sticky session
+
+Some address ranges get every page about 20 seconds late (rutracker.org answered
+our VPN exits that way while rutracker.net did not). With `POOL_URL` set to a
+proxy pool that keeps one exit per *sticky session* (the proxy user name), the
+proxy probes a few fresh sessions and SOCKS5 and sends everything through the
+fastest - SOCKS5 whenever it is within `ROUTE_KEEP_MARGIN` of the best.
+
+The account stays out of it:
+
+* **Probes are anonymous** - a `/cdn-cgi/trace` and the guest front page, no
+  cookies, no credentials, from a client that cannot hold any.
+* **The exit is pinned.** The chosen session then asks the pool for its exit
+  address (password `egress=<ip>`); the pool must refuse rather than move the
+  session to another exit when that proxy dies or idles out. Gateways whose exit
+  changes per connection are dropped by the probe, and the pinned exit is
+  re-checked (anonymously) every `ROUTE_VERIFY_SECONDS`. Any mismatch or two
+  failures in a row fall back to SOCKS5.
+* **It changes rarely.** The pick survives restarts (`route.json`), a good
+  session is kept on re-checks, and a new pool address is taken at most once per
+  `ROUTE_RESELECT_SECONDS`.
+
+FlareSolverr's browser must leave from the same address as the requests that
+carry its clearance, but Chrome cannot select a sticky session (it only sends
+proxy credentials after a 407). So the proxy runs a CONNECT relay on
+`RELAY_PORT` - port 443 only, to the mirrors and `RELAY_ALLOWED_HOSTS` only -
+which opens each tunnel through the current route; point
+`FLARESOLVERR_PROXY_URL` at it.
 
 ## Cloudflare clearance is per-path
 
@@ -146,7 +178,9 @@ Dockerfile                            the proxy image
 .github/workflows/image.yml           tests, build, publish to GHCR
 tests/                                offline unit tests
 proxy/config.py                       every environment knob, in one place
-proxy/upstream.py                     SOCKS5, mirror failover, hostname rewriting
+proxy/upstream.py                     routing requests, mirror failover, hostname rewriting
+proxy/route.py                        SOCKS5 vs a pool's sticky session: anonymous probes, pinning
+proxy/relay.py                        CONNECT relay that gives FlareSolverr the same route
 proxy/session.py                      login, bb_session/cf_clearance, captcha handling
 proxy/flaresolverr.py                 challenge detection and solving
 proxy/app.py                          the listener: routing and local endpoints
@@ -162,7 +196,7 @@ scripts/test_indexer.py               end to end through Prowlarr
 | `/forum/...` | the tracker itself |
 | `GET /healthz` | container healthcheck; 503 when `HEALTH_PROBE_URL` can't be fetched through SOCKS5 |
 | `GET /` | what this service is and how it is wired |
-| `GET /status` | active mirror, session age, clearance cookies, last error |
+| `GET /status` | route (exit address, Cloudflare colo, probe results), active mirror, session age, clearance cookies, last error |
 | `GET /captcha` | the pending login captcha image, when there is one |
 | `POST /login` | finish a captcha-blocked login: `code=<value>` |
 
@@ -172,7 +206,20 @@ scripts/test_indexer.py               end to end through Prowlarr
 | --- | --- | --- |
 | `RUTRACKER_USERNAME` / `RUTRACKER_PASSWORD` | — | the account the proxy logs in with |
 | `SOCKS5_URL` | — | e.g. `socks5h://host:1080`; empty means go direct |
-| `RUTRACKER_MIRRORS` | `https://rutracker.org,https://rutracker.net` | first entry is canonical |
+| `RUTRACKER_MIRRORS` | `https://rutracker.org,https://rutracker.net` | tried in this order |
+| `RUTRACKER_CANONICAL` | first mirror | the host Prowlarr sees in every link |
+| `POOL_URL` | — | proxy pool with sticky sessions, e.g. `http://pool:8080`; empty means SOCKS5 only |
+| `POOL_CANDIDATES` | `6` | fresh sticky sessions probed per selection |
+| `ROUTE_PROBE_TIMEOUT` | `10` | per probe request, in seconds |
+| `ROUTE_SLOW_SECONDS` / `ROUTE_SLOW_STREAK` | `8` / `3` | this many slower requests in a row trigger a re-check |
+| `ROUTE_FAIL_STREAK` | `2` | failures in a row through a pool session before falling back to SOCKS5 |
+| `ROUTE_RESELECT_SECONDS` | `1800` | least time between selections on a pool session, and between two new pool addresses |
+| `ROUTE_RETRY_SECONDS` | `600` | least time between selections while on SOCKS5 |
+| `ROUTE_KEEP_MARGIN` | `1.5` | SOCKS5, then the current session, win while at most this much slower than the best |
+| `ROUTE_VERIFY_SECONDS` | `300` | anonymous re-check of the pinned exit; `0` disables |
+| `RELAY_PORT` | `8791` | CONNECT relay for FlareSolverr (only with `POOL_URL`); `0` disables |
+| `RELAY_ALLOWED_HOSTS` | `rutracker.org,rutracker.net,rutracker.cc,challenges.cloudflare.com` | hosts (and subdomains) the relay tunnels to, port 443 only |
+| `FLARESOLVERR_PROXY_URL` | — | proxy for FlareSolverr's browser, e.g. the relay; empty means `SOCKS5_URL` |
 | `FLARESOLVERR_URL` | `http://flaresolverr:8191` | set empty, or `FLARESOLVERR_ENABLED=false`, to disable |
 | `FLARESOLVERR_TIMEOUT_MS` | `60000` | per-solve budget |
 | `FLARESOLVERR_SESSION_TTL_MINUTES` | `30` | `0` launches a fresh browser per solve |
@@ -196,7 +243,12 @@ This service answers **origin-form requests only**; an absolute-form request is
 rejected, so it cannot be used as a forward proxy. It has no authentication,
 though, and anyone who can reach it can search the tracker as your account and
 download torrents through your session. Expose port 8790 only on a network
-Prowlarr and you control, never the public internet.
+Prowlarr and you control, never the public internet. The relay port (8791)
+carries traffic out through the account's route: reachable by FlareSolverr only.
+
+A pool of public proxies only ever sees TLS tunnels to port 443 with the
+certificate checked by `requests` and by Chrome, so it learns the hostname and
+nothing else; probes carry no cookies or credentials at all.
 
 `RUTRACKER_PASSWORD` and the `bb_session` cookie in `./data` are credentials for
 your tracker account. `data/` and `.env` are both in `.gitignore`.
