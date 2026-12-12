@@ -11,8 +11,10 @@ The account must not show up from many addresses, so:
 * **The address is pinned.** Traffic names the exit (password ``egress=<ip>``):
   the pool goes there or refuses, whatever happens to the lease.
 * **Changes of exit are counted here too.** The pool's own counter is lost when
-  it restarts; this one is saved with the exit in ``lease.json``. Exits are
+  it restarts; this one is saved with the exit in ``lease.json``. Every move onto
+  a lease counts, the way back from SOCKS5 to the same exit included. Exits are
   compared by address, never by the pool's generation number.
+* **A failing exit is left alone longer every time**, so the route does not flap.
 * **An unreachable API changes nothing.** The pinned route stays in use.
 """
 
@@ -39,6 +41,10 @@ API_TIMEOUT = 35.0
 # The least time between two PUTs made out of schedule.
 FORCED_PUT_SECONDS = 60.0
 DAY_SECONDS = 86400.0
+# A failing exit is blocked for LEASE_CHECK_SECONDS, twice as long each next time
+# up to the maximum; a request that works after this long on it starts over.
+BLOCK_MAX_SECONDS = 6 * 3600.0
+BLOCK_FORGIVE_SECONDS = 3600.0
 STATES = ("active", "lost", "unavailable", "deleted")
 
 
@@ -113,11 +119,16 @@ class Router:
 
         self._slow = 0
         self._failures = 0
-        # An exit that just failed is not taken back before this time.
-        self._failed_exit: str | None = None
-        self._failed_until = float("-inf")
+        # Exits that failed: address -> (length of the last block, when it ends).
+        self._blocks: dict[str, tuple[float, float]] = {}
         self._last_forced = float("-inf")
         self._last_slow = float("-inf")
+        solver_used = config.FLARESOLVERR_ENABLED and config.FLARESOLVERR_URL
+        if self.enabled and solver_used and not config.FLARESOLVERR_LEASE_PROXY_URL:
+            # The browser would win its clearance through SOCKS5 while the requests use the pool.
+            self.enabled = False
+            self._route_reason = "FLARESOLVERR_LEASE_PROXY_URL is empty"
+            log.warning("%s; not taking a lease, using SOCKS5 only", self._route_reason)
         if self.enabled:
             self._load()
 
@@ -163,15 +174,16 @@ class Router:
                 self._failures += 1
                 if self._failures >= config.ROUTE_FAIL_STREAK:
                     log.warning("%s failed %d times in a row; falling back to SOCKS5", route.name, self._failures)
-                    self._failed_exit = route.exit
-                    self._failed_until = now + config.LEASE_CHECK_SECONDS
                     self._route_reason = "requests through the exit failed"
                     switched = self._switch_locked(self.vpn, self._route_reason)
+                    self._block_locked(route.exit, now)
                     if now - self._last_forced >= FORCED_PUT_SECONDS:
                         self._last_forced = now
                         job = self.refresh
             else:
                 self._failures = 0
+                if now - self._since >= BLOCK_FORGIVE_SECONDS:
+                    self._blocks.pop(route.exit, None)
                 if elapsed is not None:
                     self._slow = self._slow + 1 if elapsed > config.ROUTE_SLOW_SECONDS else 0
                     if (
@@ -212,8 +224,17 @@ class Router:
                 self._last_put = {"at": int(self._clock()), "result": result}
 
     def report_slow(self) -> None:
-        """Tell the pool the exit is slow and follow the answer."""
+        """Tell the pool the exit is slow and follow the answer.
+
+        Not when the day's changes are used up: a new exit would be refused here,
+        leaving the lease on an address this client will not take.
+        """
         with self._api_lock:
+            with self._lock:
+                self._prune_locked()
+                if len(self._switches) >= config.LEASE_MAX_SWITCHES_PER_DAY:
+                    log.info("requests are slow, but no more changes of exit today; keeping this one")
+                    return
             try:
                 log.info("requests are slow; asking the pool for another exit")
                 self._apply(self._call("POST", "/slow"))
@@ -311,25 +332,29 @@ class Router:
             self._notify(*switched)
 
     def _take_locked(self, exit: str) -> tuple[Route, Route] | None:
-        """Move to the lease's exit, unless it just failed or the day's changes are used up."""
+        """Move to the lease's exit, unless it is blocked or the day's changes are used up."""
         if self._current.is_pool and self._current.exit == exit:
             self._route_reason = ""
             return None
         now = self._clock()
-        if exit == self._failed_exit and now < self._failed_until:
+        if exit in self._blocks and now < self._blocks[exit][1]:
             return self._fall_back_locked("requests through the exit failed")
-        if exit != self._exit:
-            if self._exit is not None:
-                self._prune_locked()
-                if len(self._switches) >= config.LEASE_MAX_SWITCHES_PER_DAY:
-                    return self._fall_back_locked(
-                        f"{exit} refused: {len(self._switches)} changes of exit in 24 hours"
-                    )
-                self._switches.append(now)
-            self._exit = exit
-            self._save_locked()
+        # Here the address the tracker sees changes: another exit, or back from
+        # SOCKS5 to the same one. Only the first exit ever taken is free.
+        if self._exit is not None:
+            self._prune_locked()
+            if len(self._switches) >= config.LEASE_MAX_SWITCHES_PER_DAY:
+                return self._fall_back_locked(f"{exit} refused: {len(self._switches)} changes of exit in 24 hours")
+            self._switches.append(now)
+        self._exit = exit
+        self._save_locked()
         self._route_reason = ""
         return self._switch_locked(Route.lease(exit), self._reason or "lease")
+
+    def _block_locked(self, exit: str, now: float) -> None:
+        length = self._blocks[exit][0] * 2 if exit in self._blocks else config.LEASE_CHECK_SECONDS
+        length = min(length, BLOCK_MAX_SECONDS)
+        self._blocks[exit] = (length, now + length)
 
     def _fall_back_locked(self, reason: str) -> tuple[Route, Route] | None:
         if reason != self._route_reason:
@@ -392,8 +417,12 @@ class Router:
             os.makedirs(directory, exist_ok=True)
             # mkstemp creates the file 0600.
             handle, tmp = tempfile.mkstemp(prefix="lease.", suffix=".tmp", dir=directory)
-            with os.fdopen(handle, "w", encoding="utf-8") as out:
-                json.dump({"exit": self._exit, "switches": self._switches}, out)
-            os.replace(tmp, config.LEASE_STATE_PATH)
+            try:
+                with os.fdopen(handle, "w", encoding="utf-8") as out:
+                    json.dump({"exit": self._exit, "switches": self._switches}, out)
+                os.replace(tmp, config.LEASE_STATE_PATH)
+            except BaseException:
+                os.unlink(tmp)
+                raise
         except OSError as exc:
             log.warning("could not save the lease state: %s", exc)

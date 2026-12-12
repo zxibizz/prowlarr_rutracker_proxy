@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
+import threading
 import time
 import unittest
 from types import SimpleNamespace
@@ -41,7 +43,7 @@ class ConfigCase(unittest.TestCase):
 
 class ProxyBlockTest(ConfigCase):
     def setUp(self) -> None:
-        self.override(FLARESOLVERR_PROXY_URL=POOL_LOGIN_PORT, SOCKS5_URL="socks5h://tunnel.test:1080")
+        self.override(FLARESOLVERR_LEASE_PROXY_URL=POOL_LOGIN_PORT, SOCKS5_URL="socks5h://tunnel.test:1080")
 
     def test_lease_route_uses_the_pool_login_port(self) -> None:
         self.override(LEASE_NAME="rt-test")
@@ -63,7 +65,7 @@ class ProxyBlockTest(ConfigCase):
 
     def test_lease_without_an_exit_or_a_login_port_falls_back_to_socks5(self) -> None:
         self.assertEqual(FlareSolverr(route_fn=lambda: lease(None))._proxy_block(), {"url": "socks5://tunnel.test:1080"})
-        self.override(FLARESOLVERR_PROXY_URL="")
+        self.override(FLARESOLVERR_LEASE_PROXY_URL="")
         self.assertEqual(
             FlareSolverr(route_fn=lambda: lease("203.0.113.7"))._proxy_block(), {"url": "socks5://tunnel.test:1080"}
         )
@@ -77,7 +79,7 @@ class ProxyBlockTest(ConfigCase):
 class SessionPerExitTest(ConfigCase):
     def setUp(self) -> None:
         self.override(
-            FLARESOLVERR_PROXY_URL=POOL_LOGIN_PORT,
+            FLARESOLVERR_LEASE_PROXY_URL=POOL_LOGIN_PORT,
             SOCKS5_URL="socks5h://tunnel.test:1080",
             FLARESOLVERR_URL="http://flaresolverr.test:8191",
             FLARESOLVERR_ENABLED=True,
@@ -227,6 +229,82 @@ class LoginRateTest(SessionCase):
         self.outcome = None
         self.session.relogin(captcha_code="1234")
         self.assertEqual(self.calls, [None, "1234"])
+
+    def test_a_code_without_a_pending_captcha_is_limited(self) -> None:
+        with self.assertRaises(LoginFailed):
+            self.session.relogin(captcha_code="1234")
+        for code in ("1234", "5678"):
+            with self.assertRaises(LoginFailed):
+                self.session.relogin(captcha_code=code)
+        self.assertEqual(self.calls, ["1234"])
+        self.assertIn("LOGIN_MIN_INTERVAL_SECONDS", self.session.last_error)
+
+    def test_an_empty_code_with_a_pending_captcha_is_limited(self) -> None:
+        self.outcome = CaptchaRequired("captcha")
+        with self.assertRaises(CaptchaRequired):
+            self.session.relogin()
+        self.session.pending_captcha = {"cap_sid": "s"}
+        with self.assertRaises(CaptchaRequired):
+            self.session.relogin(captcha_code="")
+        self.assertEqual(self.calls, [None])
+
+
+class CaptchaGoneTest(SessionCase):
+    def test_a_form_without_a_captcha_ends_the_exemption(self) -> None:
+        self.override(LOGIN_MIN_INTERVAL_SECONDS=600)
+        session = self.make_session()
+        session.pending_captcha = {"cap_sid": "s"}
+        forms: list[int] = []
+
+        def login_form() -> dict:
+            forms.append(1)
+            return {}
+
+        def refuse(*args, **kwargs):
+            raise LoginFailed("login rejected")
+
+        session._login_form = login_form
+        session.upstream.request = refuse
+        for code in ("1234", "5678"):
+            with self.assertRaises(LoginFailed):
+                session.relogin(captcha_code=code)
+        self.assertIsNone(session.pending_captcha)
+        self.assertEqual(len(forms), 1)
+
+
+class SaveTest(SessionCase):
+    def leftovers(self) -> list[str]:
+        return [name for name in os.listdir(os.path.dirname(config.STATE_PATH)) if name.endswith(".tmp")]
+
+    def test_concurrent_saves_do_not_collide(self) -> None:
+        session = self.make_session()
+        session.bb_session = "bb"
+        errors: list[Exception] = []
+
+        def save() -> None:
+            try:
+                for _ in range(200):
+                    session._save()
+            except Exception as exc:  # noqa: BLE001 - collected for the assertion
+                errors.append(exc)
+
+        threads = [threading.Thread(target=save) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        with open(config.STATE_PATH, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["bb_session"], "bb")
+        self.assertEqual(stat.S_IMODE(os.stat(config.STATE_PATH).st_mode), 0o600)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_a_failed_save_leaves_no_temporary_file(self) -> None:
+        session = self.make_session()
+        os.mkdir(config.STATE_PATH)  # os.replace cannot put a file over it
+        with self.assertRaises(OSError):
+            session._save()
+        self.assertEqual(self.leftovers(), [])
 
 
 class LoginRateAcrossRestartsTest(SessionCase):

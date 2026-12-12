@@ -109,11 +109,11 @@ class FlareSolverr:
         if route is _CURRENT:
             route = self._route()
         exit_ip = self._lease_exit(route)
-        if exit_ip and config.FLARESOLVERR_PROXY_URL:
+        if exit_ip and config.FLARESOLVERR_LEASE_PROXY_URL:
             # The pool's login port: the password pins the browser to the lease's
             # exit, so it shows the tracker the same address as the requests do.
             return {
-                "url": config.FLARESOLVERR_PROXY_URL,
+                "url": config.FLARESOLVERR_LEASE_PROXY_URL,
                 "username": getattr(config, "LEASE_NAME", "rutracker"),
                 "password": f"egress={exit_ip}",
             }

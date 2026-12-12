@@ -66,7 +66,8 @@ Logins are rationed: two attempts, successful or not, are at least
 `session.json`, so the interval holds across restarts), and requests that pile up behind a failed
 attempt do not repeat it. Inside the interval a login is refused without
 touching the tracker, and `last_error` in `/status` says when the next one is
-allowed. A captcha answer is your own attempt and is never held back.
+allowed. The answer to a pending captcha is your own attempt and is not held back; a code
+posted while no captcha is pending is rationed like any other login.
 
 ## Mirror failover
 
@@ -109,17 +110,27 @@ The account stays out of the choice:
   (`prefer_egress`), and the pool refuses rather than silently moving the lease
   to another address. The lease expires after `LEASE_TTL` without renewal.
 * **It changes rarely.** The pool moves a lease at most once per
-  `LEASE_MIN_SWITCH_SECONDS`, and the proxy accepts at most
-  `LEASE_MAX_SWITCHES_PER_DAY` new exits a day (counted in `lease.json`, which
-  survives restarts); past that it stays on SOCKS5. `ROUTE_FAIL_STREAK` failures
-  in a row through the lease fall back to SOCKS5 at once; `ROUTE_SLOW_STREAK`
-  requests slower than `ROUTE_SLOW_SECONDS` ask the pool for a faster exit.
+  `LEASE_MIN_SWITCH_SECONDS`, and the proxy moves onto a lease at most
+  `LEASE_MAX_SWITCHES_PER_DAY` times a day: to a new exit, or back from SOCKS5 to
+  the same one (only the first exit ever taken is free). The count is kept in
+  `lease.json` and survives restarts; past the limit it stays on SOCKS5.
+  `ROUTE_SLOW_STREAK` requests slower than `ROUTE_SLOW_SECONDS` ask the pool for
+  a faster exit, unless the limit is already used up.
+* **It does not flap.** `ROUTE_FAIL_STREAK` failures in a row through the lease
+  fall back to SOCKS5 at once and block that exit for `LEASE_CHECK_SECONDS`,
+  twice as long after each further block, up to 6 hours. A request that works
+  after an hour on the exit starts the count over.
 
 FlareSolverr's browser must leave from the same address as the requests that
 carry its clearance. Chrome only sends proxy credentials after a `407`, so
-`FLARESOLVERR_PROXY_URL` points at the pool's login port, which asks for them;
-the browser is given the user `LEASE_NAME` and the password `egress=<exit>`.
-On SOCKS5 the browser uses `SOCKS5_URL` as well.
+`FLARESOLVERR_LEASE_PROXY_URL` points at the pool's login port, which asks for
+them; the browser is given the user `LEASE_NAME` and the password
+`egress=<exit>`. On SOCKS5 the browser uses `SOCKS5_URL` as well.
+
+While FlareSolverr is enabled and `FLARESOLVERR_LEASE_PROXY_URL` is empty, **no
+lease is taken at all**: the browser would leave through SOCKS5 while the
+requests used the pool. The proxy stays on SOCKS5, logs a warning at start and
+gives the reason in `/status`.
 
 **A new exit drops the clearance, not the login.** A `cf_*` cookie only counts
 from the address that won it, so when the exit changes (another lease exit, or
@@ -226,7 +237,7 @@ scripts/test_indexer.py               end to end through Prowlarr
 | `SOCKS5_URL` | — | e.g. `socks5h://host:1080`; empty means go direct |
 | `RUTRACKER_MIRRORS` | `https://rutracker.org,https://rutracker.net` | tried in this order |
 | `RUTRACKER_CANONICAL` | first mirror | the host Prowlarr sees in every link |
-| `LOGIN_MIN_INTERVAL_SECONDS` | `600` | least time between two login attempts; a captcha answer is exempt |
+| `LOGIN_MIN_INTERVAL_SECONDS` | `600` | least time between two login attempts; the answer to a pending captcha is exempt |
 | `POOL_URL` | — | the pool's proxy port for traffic, e.g. `http://pool:8080` |
 | `POOL_API_URL` | — | the pool's management API; empty means SOCKS5 only |
 | `API_TOKEN_FILE` | — | file with the bearer token for `POOL_API_URL` (read on every call) |
@@ -236,11 +247,11 @@ scripts/test_indexer.py               end to end through Prowlarr
 | `LEASE_UPSTREAMS` | `awg-nl` | the pool's own upstreams a candidate must beat |
 | `LEASE_PREFER_UPSTREAM_MARGIN` | `1.5` | an upstream wins while at most this much slower than the best |
 | `LEASE_MIN_SWITCH_SECONDS` | `1800` | least time between two exits of the lease |
-| `LEASE_MAX_SWITCHES_PER_DAY` | `4` | new exits accepted per 24 h; past that, SOCKS5 |
+| `LEASE_MAX_SWITCHES_PER_DAY` | `4` | moves onto a lease per 24 h (a new exit, or back from SOCKS5); past that, SOCKS5 |
 | `LEASE_TTL` | `1800` | the lease expires this long after its last renewal |
 | `ROUTE_FAIL_STREAK` | `2` | failures in a row through the lease before falling back to SOCKS5 |
 | `ROUTE_SLOW_SECONDS` / `ROUTE_SLOW_STREAK` | `8` / `3` | this many slower requests in a row ask the pool for a faster exit |
-| `FLARESOLVERR_PROXY_URL` | — | proxy for FlareSolverr's browser on a lease: the pool's login port (it answers `407`); `SOCKS5_URL` is used otherwise |
+| `FLARESOLVERR_LEASE_PROXY_URL` | — | proxy for FlareSolverr's browser on a lease: the pool's login port (it answers `407`). Empty with FlareSolverr enabled means no lease, SOCKS5 only |
 | `FLARESOLVERR_URL` | `http://flaresolverr:8191` | set empty, or `FLARESOLVERR_ENABLED=false`, to disable |
 | `FLARESOLVERR_TIMEOUT_MS` | `60000` | per-solve budget |
 | `FLARESOLVERR_SESSION_TTL_MINUTES` | `30` | `0` launches a fresh browser per solve |

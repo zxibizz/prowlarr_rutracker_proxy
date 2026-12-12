@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -132,12 +133,17 @@ class RuTrackerSession:
             "clearance_mirror": self.clearance_mirror,
             "last_login_attempt": self._last_login_attempt,
         }
-        os.makedirs(os.path.dirname(config.STATE_PATH), exist_ok=True)
-        tmp = config.STATE_PATH + ".tmp"
-        descriptor = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(state, handle)
-        os.replace(tmp, config.STATE_PATH)
+        directory = os.path.dirname(config.STATE_PATH) or "."
+        os.makedirs(directory, exist_ok=True)
+        # Its own temporary file per call: saves run concurrently. mkstemp creates it 0600.
+        descriptor, tmp = tempfile.mkstemp(prefix="session.", suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                json.dump(state, handle)
+            os.replace(tmp, config.STATE_PATH)
+        except BaseException:
+            os.unlink(tmp)
+            raise
 
     # ------------------------------------------------------------------ cookies
     def cookies(self, mirror: str | None = None) -> dict[str, str]:
@@ -272,13 +278,14 @@ class RuTrackerSession:
         Every attempt, whatever its outcome, moves the generation on, so callers that
         queued behind a failed one do not repeat it; and two attempts are at least
         LOGIN_MIN_INTERVAL_SECONDS apart - a burst of logins, failed ones above all,
-        is what gets an account noticed. A captcha answer is the owner's own
-        attempt and is not limited.
+        is what gets an account noticed. The answer to a pending captcha is the
+        owner's own attempt and is not limited; a code sent when none is pending is.
         """
         with self._login_lock:
             if seen_generation is not None and seen_generation != self._generation:
                 return
-            if not captcha_code and self._last_login_attempt:
+            answering = bool(captcha_code and self.pending_captcha)
+            if not answering and self._last_login_attempt:
                 now = time.time()
                 if self._last_login_attempt > now:
                     self._last_login_attempt = now  # the clock went back
@@ -326,7 +333,10 @@ class RuTrackerSession:
             "login_password": config.PASSWORD,
             "login": "Login",
         }
-        if form.get("cap_sid"):
+        if not form.get("cap_sid"):
+            # No longer asked for: nothing is waiting for an answer.
+            self.pending_captcha = None
+        else:
             if not captcha_code:
                 self.pending_captcha = form
                 raise CaptchaRequired(

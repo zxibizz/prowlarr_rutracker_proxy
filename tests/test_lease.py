@@ -83,6 +83,9 @@ class _Configured(unittest.TestCase):
         self.addCleanup(self.api.shutdown)
         settings = dict(
             POOL_URL="http://pool.test:8080",
+            FLARESOLVERR_LEASE_PROXY_URL="http://pool.test:8082",
+            FLARESOLVERR_ENABLED=True,
+            FLARESOLVERR_URL="http://flaresolverr.test:8191",
             POOL_API_URL=f"http://127.0.0.1:{self.api.server_address[1]}",
             API_TOKEN_FILE=token,
             LEASE_STATE_PATH=os.path.join(tmp.name, "lease.json"),
@@ -172,17 +175,17 @@ class PutTest(_Configured):
         self.assertIn("24 hours", router.status()["route_reason"])
         router.refresh()
         self.assertEqual(len(self.events), 3, "staying on SOCKS5 is not another event")
-        # The exit already taken is not a change.
+        # Going back to the exit already taken shows the account to another address too.
         self.api.reply = lease(B)
         router.refresh()
-        self.assertEqual(router.current().exit, B)
+        self.assertIs(router.current(), router.vpn)
         self.now += 86401
         self.api.reply = lease(C)
         router.refresh()
         self.assertEqual(router.current().exit, C)
 
     def test_lost_unavailable_and_deleted_mean_socks5(self) -> None:
-        for state in ("lost", "unavailable", "deleted"):
+        for count, state in enumerate(("lost", "unavailable", "deleted"), 1):
             with self.subTest(state):
                 router = self.started()
                 self.events.clear()
@@ -192,11 +195,22 @@ class PutTest(_Configured):
                 self.assertEqual(self.events, [(A, None)])
                 status = router.status()
                 self.assertEqual((status["state"], status["reason"], status["exit"]), (state, "gone", None))
-                # The same exit again: back, and not a change.
+                # The same exit again: back, and that is a change.
                 self.api.reply = lease(A)
                 router.refresh()
                 self.assertEqual(router.current().exit, A)
-                self.assertEqual(router.status()["switches_24h"], 0)
+                self.assertEqual(router.status()["switches_24h"], count)
+
+    def test_flapping_between_lost_and_active_stops_at_the_limit(self) -> None:
+        router = self.started()
+        self.events.clear()
+        for _ in range(20):
+            for reply in (lease(None, state="lost"), lease(A), lease(None, state="unavailable"), lease(A)):
+                self.api.reply = reply
+                router.refresh()
+        self.assertEqual(self.events.count((None, A)), 4)
+        self.assertIs(router.current(), router.vpn)
+        self.assertEqual(self.saved()["switches"], [self.now] * 4)
 
     def test_api_errors_keep_the_route_and_hide_the_token(self) -> None:
         router = self.started()
@@ -323,6 +337,121 @@ class NoteTest(_Configured):
         self.now += 1800
         router.note(router.current(), elapsed=9.0)
         self.assertEqual(len(self.api.calls), 3)
+
+
+class FlappingTest(_Configured):
+    def fail(self, router: Router) -> None:
+        route = router.current()
+        router.note(route, failed=True)
+        router.note(route, failed=True)
+
+    def test_an_exit_that_always_fails_is_taken_back_within_the_limit_only(self) -> None:
+        router = self.started()
+        returns: list[float] = []
+        router.on_switch(lambda previous, current: returns.append(self.now) if current.is_pool else None)
+        start = self.now
+        failed_at: list[float] = []
+        # A day of checks every 5 minutes; whatever goes through the exit fails.
+        while self.now < start + 86400:
+            if router.current().is_pool:
+                failed_at.append(self.now)
+                self.fail(router)
+            self.now += 300
+            router.refresh()
+        self.assertEqual(len(returns), 4)
+        self.assertEqual([back - failed for failed, back in zip(failed_at, returns)], [300, 600, 1200, 2400])
+        self.assertIs(router.current(), router.vpn)
+
+    def test_the_block_doubles_up_to_six_hours(self) -> None:
+        self.override(LEASE_MAX_SWITCHES_PER_DAY=100)
+        router = self.started()
+        lengths = []
+        for _ in range(9):
+            self.fail(router)
+            failed_at = self.now
+            while not router.current().is_pool:
+                self.now += 300
+                router.refresh()
+            lengths.append(self.now - failed_at)
+        self.assertEqual(lengths, [300, 600, 1200, 2400, 4800, 9600, 19200, 21600, 21600])
+
+    def test_each_exit_keeps_its_own_block(self) -> None:
+        router = self.started()
+        self.api.reply = lease(B)
+        self.fail(router)  # A is blocked, the forced PUT takes B
+        self.now += 100
+        self.fail(router)  # and B
+        self.api.reply = lease(A)
+        router.refresh()
+        self.assertIs(router.current(), router.vpn)
+
+    def test_an_hour_of_work_on_the_exit_starts_the_block_over(self) -> None:
+        for worked, expected in ((3599, 600), (3600, 300)):
+            with self.subTest(worked=worked):
+                if os.path.exists(config.LEASE_STATE_PATH):
+                    os.remove(config.LEASE_STATE_PATH)
+                router = self.started()
+                self.fail(router)
+                self.now += 300
+                router.refresh()
+                self.now += worked
+                router.note(router.current(), elapsed=1.0)
+                self.fail(router)
+                self.assertEqual(router._blocks[A][0], expected)
+
+    def test_an_idle_hour_does_not_start_the_block_over(self) -> None:
+        router = self.started()
+        self.fail(router)
+        self.now += 300
+        router.refresh()
+        self.now += 7200
+        self.fail(router)
+        self.assertEqual(router._blocks[A][0], 600)
+
+    def test_slow_is_not_reported_once_the_limit_is_used_up(self) -> None:
+        self.override(LEASE_MAX_SWITCHES_PER_DAY=1)
+        router = self.started()
+        self.api.reply = lease(B)
+        router.refresh()
+        calls = len(self.api.calls)
+        for _ in range(3):
+            router.note(router.current(), elapsed=9.0)
+        self.assertEqual(len(self.api.calls), calls)
+        self.now += 86401
+        for _ in range(3):
+            router.note(router.current(), elapsed=9.0)
+        self.assertEqual(self.api.calls[-1][:2], ("POST", "/sessions/rutracker/slow"))
+
+
+class BrowserProxyRequiredTest(_Configured):
+    overrides = {"FLARESOLVERR_LEASE_PROXY_URL": ""}
+
+    def test_no_lease_without_a_proxy_for_the_browser(self) -> None:
+        with open(config.LEASE_STATE_PATH, "w", encoding="utf-8") as handle:
+            json.dump({"exit": A, "switches": []}, handle)
+        self.api.reply = lease(A)
+        with self.assertLogs("lease", level="WARNING") as logs:
+            router = self.router()
+            router.start()
+        self.assertEqual(len(logs.output), 1)
+        self.assertIs(router.current(), router.vpn)
+        status = router.status()
+        self.assertFalse(status["enabled"])
+        self.assertIn("FLARESOLVERR_LEASE_PROXY_URL", status["route_reason"])
+        self.assertEqual(self.api.calls, [])
+
+    def test_without_flaresolverr_there_is_no_browser_to_worry_about(self) -> None:
+        self.override(FLARESOLVERR_ENABLED=False)
+        self.assertEqual(self.started().current().exit, A)
+
+
+class SaveTest(_Configured):
+    def test_a_failed_save_leaves_no_temporary_file(self) -> None:
+        directory = os.path.dirname(config.LEASE_STATE_PATH)
+        os.mkdir(config.LEASE_STATE_PATH)  # os.replace cannot put a file over it
+        with self.assertLogs("lease", level="WARNING"):
+            self.started()
+        self.assertEqual([name for name in os.listdir(directory) if name.endswith(".tmp")], [])
 
 
 class NoPoolTest(_Configured):

@@ -112,9 +112,10 @@ LEASE_STATE_PATH = os.path.join(STATE_DIR, "lease.json")
 
 # ------------------------------------------------------------------ flaresolverr
 FLARESOLVERR_URL = _text("FLARESOLVERR_URL", "http://flaresolverr:8191").rstrip("/")
-# The proxy FlareSolverr's browser is given; empty means SOCKS5_URL. Point it at
-# the pool's port for browsers (the one that answers 407) when a pool is in use.
-FLARESOLVERR_PROXY_URL = _text("FLARESOLVERR_PROXY_URL", "")
+# The proxy FlareSolverr's browser is given on a pool lease: the pool's port for
+# browsers (the one that answers 407). Without it no lease is taken while
+# FlareSolverr is enabled. On SOCKS5 the browser uses SOCKS5_URL.
+FLARESOLVERR_LEASE_PROXY_URL = _text("FLARESOLVERR_LEASE_PROXY_URL", "")
 FLARESOLVERR_TIMEOUT_MS = _int("FLARESOLVERR_TIMEOUT_MS", 60000)
 FLARESOLVERR_SESSION_TTL_MINUTES = _int("FLARESOLVERR_SESSION_TTL_MINUTES", 30)
 FLARESOLVERR_ENABLED = _bool("FLARESOLVERR_ENABLED", True)
