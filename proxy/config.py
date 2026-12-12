@@ -96,6 +96,8 @@ ROUTE_RESELECT_SECONDS = _float("ROUTE_RESELECT_SECONDS", 1800.0)
 ROUTE_RETRY_SECONDS = _float("ROUTE_RETRY_SECONDS", 600.0)
 # The current session is kept while it is at most this much slower than the best.
 ROUTE_KEEP_MARGIN = _float("ROUTE_KEEP_MARGIN", 1.5)
+# How often the current pool session's exit address is re-checked (anonymously); 0 disables.
+ROUTE_VERIFY_SECONDS = _float("ROUTE_VERIFY_SECONDS", 300.0)
 ROUTE_PATH = os.path.join(STATE_DIR, "route.json")
 
 # A CONNECT relay for FlareSolverr's browser, so it leaves through the same route

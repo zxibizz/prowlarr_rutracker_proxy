@@ -292,7 +292,8 @@ class Upstream:
             switched = self.router.note(route, failed=True)
             if not route.is_pool:
                 raise
-            if switched and method in ("GET", "HEAD"):
+            # Moved off it by this failure or meanwhile by another request: either way not this route.
+            if (switched or route is not self.router.current()) and method in ("GET", "HEAD"):
                 # The pool session gave out and the router fell back: try once more there.
                 log.warning("%s %s failed through %s (%s); retrying on %s", method, url, route.name, exc, self.router.current().name)
                 return self._send(method, url, headers, body, cookies)

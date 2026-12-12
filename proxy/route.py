@@ -189,6 +189,23 @@ def anonymous_session(route: Route) -> requests.Session:
     return session
 
 
+def trace_exit(route: Route, mirror: str, session_factory: Callable[[Route], requests.Session] = anonymous_session) -> str:
+    """The exit address Cloudflare sees through ``route``, over a fresh connection."""
+    with session_factory(route) as session:
+        trace = session.get(
+            mirror + TRACE_PATH,
+            headers={"User-Agent": config.DEFAULT_USER_AGENT},
+            timeout=config.ROUTE_PROBE_TIMEOUT,
+            allow_redirects=False,
+        )
+        fields = dict(line.split("=", 1) for line in trace.text.splitlines() if "=" in line)
+        trace.close()
+    ip = fields.get("ip") or ""
+    if not ip:
+        raise TunnelError("the trace did not show the exit address")
+    return ip
+
+
 def probe(route: Route, mirror: str, session_factory: Callable[[Route], requests.Session] = anonymous_session) -> float:
     """Time the guest front page through ``route``; fills in exit_ip/colo/latency.
 
@@ -234,6 +251,17 @@ def probe(route: Route, mirror: str, session_factory: Callable[[Route], requests
     if page.status_code != 200 or "challenge" in mitigated:
         route.error = f"HTTP {page.status_code}{' challenge' if mitigated else ''}"
         raise TunnelError(route.error)
+    if route.is_pool:
+        # Some public gateways leave from another address on every connection; a
+        # session pinned to one of them would not stay on it.
+        try:
+            again = trace_exit(route, mirror, session_factory)
+        except (requests.RequestException, TunnelError) as exc:
+            route.error = f"second trace: {exc}"[:200]
+            raise
+        if again != route.exit_ip:
+            route.error = f"exit changed between connections: {route.exit_ip} -> {again}"
+            raise TunnelError(route.error)
     route.latency = elapsed
     return elapsed
 
@@ -247,10 +275,12 @@ class Router:
         probe_fn: Callable[[Route, str], float] | None = None,
         clock: Callable[[], float] = time.monotonic,
         background: bool = True,
+        trace_fn: Callable[[Route, str], str] | None = None,
     ) -> None:
         self.vpn = Route.vpn()
         self.enabled = bool(config.POOL_URL)
         self._probe = probe_fn or probe
+        self._trace = trace_fn or trace_exit
         self._clock = clock
         self._background = background
         self._lock = threading.Lock()
@@ -282,6 +312,8 @@ class Router:
         saved = self._load()
         self._ready.clear()
         self._spawn("startup", saved)
+        if config.ROUTE_VERIFY_SECONDS > 0:
+            threading.Thread(target=self._verify_loop, name="route-verify", daemon=True).start()
 
     def current(self) -> Route:
         if not self._ready.is_set():
@@ -325,6 +357,36 @@ class Router:
         if reason:
             self._spawn(reason, None if switched else route)
         return switched is not None
+
+    def verify(self) -> None:
+        """Re-check, anonymously, that the pool session still leaves from its pinned address."""
+        with self._lock:
+            route = self._current
+        if not route.is_pool or not route.egress:
+            return
+        try:
+            ip = self._trace(route, self.mirror)
+        except Exception as exc:  # noqa: BLE001 - counted like a failed request
+            log.warning("%s: exit check failed: %s", route.name, exc)
+            self.note(route, failed=True)
+            return
+        if ip == route.egress:
+            return
+        log.error("%s left from %s instead of %s; back to SOCKS5", route.name, ip, route.egress)
+        with self._lock:
+            if route is not self._current:
+                return
+            route.error = f"exit changed to {ip}"
+            switched = self._switch_locked(self.vpn, "exit changed")
+        self._notify(*switched)
+
+    def _verify_loop(self) -> None:
+        while True:
+            time.sleep(config.ROUTE_VERIFY_SECONDS)
+            try:
+                self.verify()
+            except Exception as exc:  # noqa: BLE001 - the loop must survive
+                log.error("route verification failed: %s", exc)
 
     def status(self) -> dict:
         with self._lock:

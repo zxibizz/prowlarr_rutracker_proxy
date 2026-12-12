@@ -99,7 +99,12 @@ class ProbeIsAnonymousTest(_Configured):
         self.assertEqual(route.colo, "FRA")
         self.assertEqual(
             [request.url for request in sent],
-            ["https://rutracker.org/cdn-cgi/trace", "https://rutracker.org/forum/index.php"],
+            [
+                "https://rutracker.org/cdn-cgi/trace",
+                "https://rutracker.org/forum/index.php",
+                # again over a new connection: the exit must not change
+                "https://rutracker.org/cdn-cgi/trace",
+            ],
         )
         for request in sent:
             # The trace answered with Set-Cookie; the jar must not hand it on.
@@ -138,6 +143,29 @@ class ProbeIsAnonymousTest(_Configured):
     def test_pinned_session_on_another_address_fails(self) -> None:
         with self.assertRaises(OSError):
             self._pinned_probe(b"ip=198.51.100.1\ncolo=AMS\n")
+
+    def test_rotating_gateway_fails(self) -> None:
+        exits = iter([b"ip=203.0.113.7\n", b"ip=203.0.113.99\n"])
+
+        def factory(route):
+            session = anonymous_session(route)
+            recorder = _Recorder([], [])
+            trace = next(exits)
+            original = recorder.send
+
+            def send(request, **kwargs):
+                response = original(request, **kwargs)
+                if request.url.endswith("/cdn-cgi/trace"):
+                    response._content = trace
+                    response.raw = io.BytesIO(trace)
+                return response
+
+            recorder.send = send
+            session.mount("https://", recorder)
+            return session
+
+        with self.assertRaises(OSError):
+            probe(Route.pool("rt-rot"), "https://rutracker.org", session_factory=factory)
 
     def test_trace_without_address_fails(self) -> None:
         with self.assertRaises(OSError):
@@ -330,6 +358,32 @@ class NoteTest(_Configured):
         self.now += config.ROUTE_RESELECT_SECONDS
         router.note(router.vpn, elapsed=20.0)
         self.assertTrue(calls)
+
+    def _pinned_router(self, trace_fn) -> tuple[Router, Route]:
+        router = Router(probe_fn=lambda r, m: (_ for _ in ()).throw(OSError("x")), clock=self.clock,
+                        background=False, trace_fn=trace_fn)
+        route = Route.pool("rt-pin", egress="203.0.113.7")
+        with router._lock:
+            router._switch_locked(route, "test")
+        router._last_selection = self.now
+        return router, route
+
+    def test_verify_keeps_a_session_on_its_address(self) -> None:
+        router, route = self._pinned_router(lambda r, m: "203.0.113.7")
+        router.verify()
+        self.assertIs(router.current(), route)
+
+    def test_verify_leaves_a_session_that_moved(self) -> None:
+        router, route = self._pinned_router(lambda r, m: "198.51.100.1")
+        router.verify()
+        self.assertIs(router.current(), router.vpn)
+
+    def test_verify_failures_count_like_request_failures(self) -> None:
+        router, route = self._pinned_router(lambda r, m: (_ for _ in ()).throw(requests.ConnectionError("refused")))
+        router.verify()
+        self.assertIs(router.current(), route)
+        router.verify()
+        self.assertIs(router.current(), router.vpn)
 
     def test_stale_route_is_ignored(self) -> None:
         router = self._router()
