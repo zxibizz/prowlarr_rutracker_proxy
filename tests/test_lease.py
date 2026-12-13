@@ -337,31 +337,49 @@ class RestartTest(_Configured):
 
 
 class NoteTest(_Configured):
-    def test_fail_streak_falls_back_and_asks_again(self) -> None:
+    def test_fail_streak_falls_back_when_the_pool_keeps_the_exit(self) -> None:
         router = self.started()
         route = router.current()
+        self.api.reply = lease(A, reason="not switched: min_switch_seconds, 90 s left")
         self.assertFalse(router.note(route, failed=True))
-        self.assertTrue(router.note(route, failed=True))
+        with self.assertLogs("lease", "WARNING") as logs:
+            self.assertTrue(router.note(route, failed=True))
+        self.assertTrue(any("min_switch_seconds, 90 s left" in line for line in logs.output))
         self.assertIs(router.current(), router.vpn)
-        self.assertEqual([call[0] for call in self.api.calls], ["PUT", "PUT"])
+        self.assertEqual([call[0] for call in self.api.calls], ["PUT", "POST"])
+        self.assertEqual(self.api.calls[-1][1], "/sessions/rutracker/slow")
         # The pool still names the exit that just failed: not taken back yet.
         self.assertEqual(self.events[-1], (A, None))
         self.now += 301
         router.refresh()
         self.assertEqual(router.current().exit, A)
 
-    def test_extra_put_takes_a_new_exit_and_is_rate_limited(self) -> None:
+    def test_failures_take_a_new_exit_at_once_and_are_reported_rate_limited(self) -> None:
         router = self.started()
         self.api.reply = lease(B)
         route = router.current()
         router.note(route, failed=True)
         self.assertTrue(router.note(route, failed=True))
+        self.assertEqual(self.api.calls[-1][:2], ("POST", "/sessions/rutracker/slow"))
         self.assertEqual(router.current().exit, B)
+        self.assertEqual(router.status()["switches_24h"], 1)
         self.now += 59
         route = router.current()
         router.note(route, failed=True)
         self.assertTrue(router.note(route, failed=True))
         self.assertEqual(len(self.api.calls), 2)
+        self.assertIs(router.current(), router.vpn)
+
+    def test_failures_are_not_reported_once_the_limit_is_used_up(self) -> None:
+        self.override(LEASE_MAX_SWITCHES_PER_DAY=1)
+        router = self.started()
+        self.api.reply = lease(B)
+        router.refresh()
+        calls = len(self.api.calls)
+        route = router.current()
+        router.note(route, failed=True)
+        self.assertTrue(router.note(route, failed=True))
+        self.assertEqual(len(self.api.calls), calls)
 
     def test_a_success_resets_the_streak(self) -> None:
         router = self.started()
@@ -435,7 +453,7 @@ class FlappingTest(_Configured):
     def test_each_exit_keeps_its_own_block(self) -> None:
         router = self.started()
         self.api.reply = lease(B)
-        self.fail(router)  # A is blocked, the forced PUT takes B
+        self.fail(router)  # A is blocked, the report takes B
         self.now += 100
         self.fail(router)  # and B
         self.api.reply = lease(A)

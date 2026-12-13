@@ -185,7 +185,7 @@ class Router:
                     self._block_locked(route.exit, now)
                     if now - self._last_forced >= FORCED_PUT_SECONDS:
                         self._last_forced = now
-                        job = self.refresh
+                        job = self.report_failed
             else:
                 self._failures = 0
                 if now - self._since >= BLOCK_FORGIVE_SECONDS:
@@ -252,6 +252,31 @@ class Router:
                 self._apply(self._call("POST", "/slow"))
             except ApiError as exc:
                 log.warning("could not report a slow exit, the route stays: %s", exc)
+
+    def report_failed(self) -> None:
+        """Tell the pool requests through the exit fail and follow the answer.
+
+        The pool's own probe may still pass, so a PUT would keep the same exit;
+        its one way to hear from a client is ``POST /slow``.
+        """
+        with self._api_lock:
+            with self._lock:
+                # Another answer has moved the route onto a lease again: that exit has not failed.
+                if self._current.is_pool:
+                    return
+                self._prune_locked()
+                if len(self._switches) >= config.LEASE_MAX_SWITCHES_PER_DAY:
+                    log.info("requests fail, but no more changes of exit today; staying on SOCKS5")
+                    return
+            try:
+                log.info("requests through the exit fail; asking the pool for another one")
+                reply = self._call("POST", "/slow")
+                reason = str(reply.get("reason") or "")
+                if reason.startswith("not switched"):
+                    log.warning("the pool kept the exit: %s", reason)
+                self._apply(reply)
+            except ApiError as exc:
+                log.warning("could not report a failing exit, the route stays: %s", exc)
 
     def status(self) -> dict:
         with self._lock:

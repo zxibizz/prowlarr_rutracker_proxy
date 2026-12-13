@@ -127,9 +127,10 @@ The account stays out of the choice:
   `ROUTE_SLOW_STREAK` requests slower than `ROUTE_SLOW_SECONDS` ask the pool for
   a faster exit, unless the limit is already used up.
 * **It does not flap.** `ROUTE_FAIL_STREAK` failures in a row through the lease
-  fall back to SOCKS5 at once and block that exit for `LEASE_CHECK_SECONDS`,
-  twice as long after each further block, up to 6 hours. A request that works
-  after an hour on the exit starts the count over.
+  fall back to SOCKS5 at once, block that exit for `LEASE_CHECK_SECONDS`, twice
+  as long after each further block, up to 6 hours, and ask the pool for another
+  exit (`POST /sessions/<name>/slow`), which is used as soon as the pool gives
+  one. A request that works after an hour on the exit starts the count over.
 
 FlareSolverr's browser must leave from the same address as the requests that
 carry its clearance. FlareSolverr's Chrome cannot use a proxy that wants a
