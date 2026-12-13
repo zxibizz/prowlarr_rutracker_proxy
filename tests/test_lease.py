@@ -387,6 +387,23 @@ class NoteTest(_Configured):
         self.assertEqual([call[0] for call in self.api.calls], ["PUT", "POST", "PUT"])
         self.assertEqual(router.current().exit, B)
 
+    def test_a_report_on_a_lost_lease_takes_it_again(self) -> None:
+        router = self.started()
+        # /slow does not pick an exit for a lost lease: only a PUT does, with on_loss=refuse.
+        replies = {"POST": lease(None, state="lost", reason="not switched: put it again"), "PUT": lease(B)}
+        call = router._call
+
+        def lost(method: str, suffix: str, body: dict | None = None) -> dict:
+            self.api.reply = replies[method]
+            return call(method, suffix, body)
+
+        router._call = lost
+        route = router.current()
+        router.note(route, failed=True)
+        self.assertTrue(router.note(route, failed=True))
+        self.assertEqual([call[0] for call in self.api.calls], ["PUT", "POST", "PUT"])
+        self.assertEqual(router.current().exit, B)
+
     def test_failures_are_not_reported_once_the_limit_is_used_up(self) -> None:
         self.override(LEASE_MAX_SWITCHES_PER_DAY=1)
         router = self.started()

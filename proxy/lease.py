@@ -275,10 +275,11 @@ class Router:
                 if reason.startswith("not switched"):
                     log.warning("the pool kept the exit: %s", reason)
                 self._apply(reply)
-                return
+                if reply.get("state") == "active":
+                    return
             except ApiError as exc:
                 log.warning("could not report a failing exit, asking for the lease again: %s", exc)
-        # The pool may have lost the lease (a restart), which only a PUT takes again.
+        # The pool may have lost the lease (a restart, or no exit left), which only a PUT takes again.
         # Outside the lock: refresh() takes it itself.
         self.refresh()
 
