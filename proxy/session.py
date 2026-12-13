@@ -231,7 +231,7 @@ class RuTrackerSession:
                 self.last_error = f"FlareSolverr: {exc}"
                 log.error("could not solve the challenge on %s: %s", mirror, exc)
                 if demote and isinstance(exc, ChallengeUnsolved):
-                    self.upstream.challenge_failed(mirror, route)
+                    self.upstream.challenge_failed(mirror, route, exc.blames_exit)
                 return None
 
             self.upstream.challenge_passed()

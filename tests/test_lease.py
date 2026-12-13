@@ -711,6 +711,7 @@ class ChallengeThroughExitTest(_Configured):
         self.override(STATE_PATH=os.path.join(os.path.dirname(config.LEASE_STATE_PATH), "session.json"))
         self.solvable: set[str] = set()
         self.solved: list[str] = []
+        self.error = "Timeout after 60.0 seconds"
         self.route_router = self.started()
         self.api.reply = lease(B)
         self.up = Upstream(self.route_router)
@@ -720,7 +721,7 @@ class ChallengeThroughExitTest(_Configured):
         mirror = url.split("/forum/")[0]
         self.solved.append(mirror)
         if mirror not in self.solvable:
-            raise ChallengeUnsolved("Timeout after 60.0 seconds")
+            raise ChallengeUnsolved(self.error)
         return {"cf_clearance": "C"}, "UA"
 
     def destroy(self) -> None:
@@ -762,6 +763,42 @@ class ChallengeThroughExitTest(_Configured):
         self.assertIsNone(self.refresh())
         self.assertEqual(self.route_router.current().exit, A)
         self.assertEqual(self.posts(), [])
+
+    def answer(self, path: str, status: int = 200) -> None:
+        response = requests.Response()
+        response.status_code = status
+        response._content = b"<html></html>"
+        with mock.patch.object(self.up, "_send", return_value=response):
+            self.up.request("GET", path)
+
+    def test_a_page_served_by_a_mirror_clears_earlier_failures(self) -> None:
+        self.refresh()  # ORG fails
+        self.answer("/forum/tracker.php?nm=x")  # NET serves searches
+        self.refresh()  # one failure on NET
+        self.assertEqual(self.solved, [ORG, NET])
+        self.assertEqual(self.route_router.current().exit, A)
+        self.assertEqual(self.posts(), [])
+
+    def test_index_page_and_errors_do_not_clear_failures(self) -> None:
+        self.refresh()
+        self.answer("/forum/index.php")
+        self.answer("/forum/tracker.php", status=403)
+        self.refresh()
+        self.assertEqual(self.posts(), ["/sessions/rutracker/slow"])
+
+    def test_a_browser_fault_only_demotes_the_mirror(self) -> None:
+        self.error = "Error solving the challenge. Message: invalid session id"
+        self.refresh()
+        self.assertEqual(self.up.active, NET)
+        self.refresh()
+        self.assertEqual(self.route_router.current().exit, A)
+        self.assertEqual(self.posts(), [])
+
+    def test_a_cloudflare_block_gives_up_the_exit(self) -> None:
+        self.error = "Error solving the challenge. Cloudflare has BLOCKED this request."
+        self.refresh()
+        self.refresh()
+        self.assertEqual(self.posts(), ["/sessions/rutracker/slow"])
 
     def test_through_socks5_only_the_mirror_is_demoted(self) -> None:
         self.api.reply = lease(A, state="lost")

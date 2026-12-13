@@ -52,6 +52,12 @@ class FlareSolverrError(Exception):
 class ChallengeUnsolved(FlareSolverrError):
     """FlareSolverr reached the page but could not get past the challenge in time."""
 
+    @property
+    def blames_exit(self) -> bool:
+        """Whether Cloudflare held the browser back, not a fault of the browser itself."""
+        message = str(self).lower()
+        return any(sign in message for sign in ("timeout after", "cloudflare", "blocked"))
+
 
 def _raise_if_unsolved(message: str) -> None:
     # "net::ERR_TUNNEL_CONNECTION_FAILED" and friends come wrapped in the same

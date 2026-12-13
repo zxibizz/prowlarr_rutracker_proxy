@@ -31,6 +31,7 @@ from typing import Callable
 import requests
 
 from . import config
+from .flaresolverr import looks_like_challenge
 from .lease import Route, Router
 
 log = logging.getLogger("upstream")
@@ -209,15 +210,16 @@ class Upstream:
             self.demotions += 1
             log.warning("%s cannot get past the challenge, switching to %s", mirror, self.mirrors[target])
 
-    def challenge_failed(self, mirror: str, route: Route) -> None:
+    def challenge_failed(self, mirror: str, route: Route, blames_exit: bool = True) -> None:
         """The challenge of ``mirror`` could not be solved through ``route``.
 
         The mirror is demoted. When no mirror's challenge can be solved through
         a pool exit, the exit is at fault: it is given up and the mirrors start
         over, so the new way out is tried without waiting out a cooldown.
+        Without ``blames_exit`` the mirror is only demoted.
         """
         self.demote(mirror)
-        if not route.is_pool:
+        if not route.is_pool or not blames_exit:
             return
         with self._state_lock:
             now = time.time()
@@ -237,7 +239,7 @@ class Upstream:
             self.demotions += 1
 
     def challenge_passed(self) -> None:
-        """A challenge was solved, so the way out can pass Cloudflare."""
+        """A challenge was solved or not raised, so the way out can pass Cloudflare."""
         with self._state_lock:
             self._unsolved.clear()
 
@@ -288,6 +290,13 @@ class Upstream:
                 continue
 
             self._note_success(mirror)
+            # index.php is never challenged, so it says nothing about the way out.
+            if (
+                response.status_code == 200
+                and path_qs.partition("?")[0] != "/forum/index.php"
+                and not looks_like_challenge(response.status_code, list(response.headers.items()), response.content)
+            ):
+                self.challenge_passed()
             return self._project(response, mirror)
 
         raise UpstreamError(f"no mirror could serve {method} {path_qs}") from last_error
