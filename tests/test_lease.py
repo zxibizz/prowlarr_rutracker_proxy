@@ -370,6 +370,23 @@ class NoteTest(_Configured):
         self.assertEqual(len(self.api.calls), 2)
         self.assertIs(router.current(), router.vpn)
 
+    def test_a_failed_report_asks_for_the_lease_again(self) -> None:
+        router = self.started()
+        # As a restarted pool does: it has no lease to report until a PUT.
+        replies = {"POST": 404, "PUT": lease(B)}
+        call = router._call
+
+        def restarted(method: str, suffix: str, body: dict | None = None) -> dict:
+            self.api.reply = replies[method]
+            return call(method, suffix, body)
+
+        router._call = restarted
+        route = router.current()
+        router.note(route, failed=True)
+        self.assertTrue(router.note(route, failed=True))
+        self.assertEqual([call[0] for call in self.api.calls], ["PUT", "POST", "PUT"])
+        self.assertEqual(router.current().exit, B)
+
     def test_failures_are_not_reported_once_the_limit_is_used_up(self) -> None:
         self.override(LEASE_MAX_SWITCHES_PER_DAY=1)
         router = self.started()
