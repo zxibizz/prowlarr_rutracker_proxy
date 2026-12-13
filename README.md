@@ -107,9 +107,12 @@ traffic as before.
 
 The account stays out of the choice:
 
-* **The pool probes, anonymously.** It measures `LEASE_PROBE_URL` through the
-  candidates (`LEASE_UPSTREAMS` are the baseline to beat, by
-  `LEASE_PREFER_UPSTREAM_MARGIN`); no cookies or credentials take part.
+* **The pool probes, anonymously.** It measures every address of
+  `LEASE_PROBE_URL` (by default `/forum/index.php` of each mirror) through the
+  candidates, and an exit must reach all of them (`LEASE_UPSTREAMS` are the
+  baseline to beat, by `LEASE_PREFER_UPSTREAM_MARGIN`); no cookies or
+  credentials take part. This needs a pool that takes a list in `probe_url`
+  (newer than `b8bf49e`): when updating, update the pool first.
 * **The exit is kept.** The proxy asks for its last exit back
   (`prefer_egress`), and the pool refuses rather than silently moving the lease
   to another address. When the pool does move a live lease, traffic follows at
@@ -267,7 +270,7 @@ scripts/test_indexer.py               end to end through Prowlarr
 | `API_TOKEN_FILE` | — | file with the bearer token for `POOL_API_URL` (read on every call) |
 | `LEASE_NAME` | `rutracker` | the lease's name |
 | `LEASE_CHECK_SECONDS` | `300` | how often the lease is renewed |
-| `LEASE_PROBE_URL` | `https://rutracker.net/forum/index.php` | what the pool measures candidates with (anonymously) |
+| `LEASE_PROBE_URL` | `/forum/index.php` of each mirror | comma-separated, at most 5: what an exit must reach, all of it (probed anonymously) |
 | `LEASE_UPSTREAMS` | `awg-nl` | the pool's own upstreams a candidate must beat |
 | `LEASE_PREFER_UPSTREAM_MARGIN` | `1.5` | an upstream wins while at most this much slower than the best |
 | `LEASE_MIN_SWITCH_SECONDS` | `1800` | least time between two exits of the lease |

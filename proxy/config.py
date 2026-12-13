@@ -44,6 +44,15 @@ def _list(name: str, default: str) -> list[str]:
     return [item.strip() for item in _text(name, default).split(",") if item.strip()]
 
 
+def _probe_urls(name: str, mirrors: list[str]) -> list[str]:
+    """The listed addresses, or the forum index of every mirror; the pool takes five at most."""
+    urls = _list(name, "") or [f"{mirror}/forum/index.php" for mirror in mirrors]
+    if len(urls) > 5:
+        source = name if _list(name, "") else f"the default of {name}, one per RUTRACKER_MIRRORS entry,"
+        raise SystemExit(f"{source} has {len(urls)} addresses; the pool takes at most 5")
+    return urls
+
+
 def _bool(name: str, default: bool) -> bool:
     raw = _text(name, "").lower()
     if not raw:
@@ -99,8 +108,9 @@ POOL_API_URL = _text("POOL_API_URL", "").rstrip("/")
 # A file with the pool API's bearer token; read on every request to the API.
 API_TOKEN_FILE = _text("API_TOKEN_FILE", "")
 LEASE_NAME = _text("LEASE_NAME", "rutracker")
-# What an exit must reach; the pool asks for it anonymously.
-LEASE_PROBE_URL = _text("LEASE_PROBE_URL", "https://rutracker.net/forum/index.php")
+# What an exit must reach, every one of them; the pool asks anonymously.
+# LEASE_PROBE_URL is comma-separated.
+LEASE_PROBE_URLS = _probe_urls("LEASE_PROBE_URL", MIRRORS)
 # VPN exits of the pool that may be the lease's exit, and how much slower than the
 # fastest proxy (seconds) they may be and still win.
 LEASE_UPSTREAMS = _list("LEASE_UPSTREAMS", "awg-nl")

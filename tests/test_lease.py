@@ -129,7 +129,10 @@ class PutTest(_Configured):
         method, path, auth, body = self.api.calls[0]
         self.assertEqual((method, path, auth), ("PUT", "/sessions/rutracker", f"Bearer {TOKEN}"))
         self.assertEqual(body, {
-            "probe_url": "https://rutracker.net/forum/index.php",
+            "probe_url": [
+                "https://rutracker.org/forum/index.php",
+                "https://rutracker.net/forum/index.php",
+            ],
             "upstreams": ["awg-nl"],
             "prefer_upstream_margin": 1.5,
             "on_loss": "refuse",
@@ -247,6 +250,30 @@ class PutTest(_Configured):
             handle.write("rotated")
         router.refresh()
         self.assertEqual(self.api.calls[-1][2], "Bearer rotated")
+
+
+class ProbeUrlsTest(unittest.TestCase):
+    MIRRORS = ["https://b.test", "https://a.test"]
+
+    def urls(self, value: str, mirrors: list[str] = MIRRORS) -> list[str]:
+        with mock.patch.dict(os.environ, {"LEASE_PROBE_URL": value}):
+            return config._probe_urls("LEASE_PROBE_URL", mirrors)
+
+    def test_default_is_every_mirror_in_order(self) -> None:
+        expected = ["https://b.test/forum/index.php", "https://a.test/forum/index.php"]
+        for value in ("", "  ", " , ,"):
+            self.assertEqual(self.urls(value), expected)
+
+    def test_explicit_list_replaces_the_default(self) -> None:
+        self.assertEqual(self.urls(" https://x.test/1 , ,https://y.test/2,"), ["https://x.test/1", "https://y.test/2"])
+
+    def test_more_than_five_stops_the_start(self) -> None:
+        five = [f"https://x.test/{n}" for n in range(5)]
+        self.assertEqual(self.urls(",".join(five)), five)
+        with self.assertRaisesRegex(SystemExit, "LEASE_PROBE_URL has 6 addresses"):
+            self.urls(",".join(five + ["https://x.test/5"]))
+        with self.assertRaisesRegex(SystemExit, "RUTRACKER_MIRRORS"):
+            self.urls("", [f"https://m{n}.test" for n in range(6)])
 
 
 class RouteTest(_Configured):

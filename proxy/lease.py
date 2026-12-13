@@ -94,7 +94,7 @@ class Router:
         self.enabled = bool(config.POOL_API_URL and config.POOL_URL)
         if config.POOL_API_URL and not config.POOL_URL:
             log.warning("POOL_API_URL is set but POOL_URL is empty; using SOCKS5 only")
-        # Kept for Upstream: the pool probes LEASE_PROBE_URL, whatever mirror is active.
+        # Kept for Upstream: the pool probes LEASE_PROBE_URLS, whatever mirror is active.
         self.mirror_fn: Callable[[], str] = lambda: config.MIRRORS[0]
         self._clock = clock
         self._background = background
@@ -211,7 +211,7 @@ class Router:
             with self._lock:
                 prefer = self._exit or ""
             body = {
-                "probe_url": config.LEASE_PROBE_URL,
+                "probe_url": config.LEASE_PROBE_URLS,
                 "upstreams": config.LEASE_UPSTREAMS,
                 "prefer_upstream_margin": config.LEASE_PREFER_UPSTREAM_MARGIN,
                 "on_loss": "refuse",
