@@ -111,7 +111,9 @@ The account stays out of the choice:
   `LEASE_PROBE_URL` (by default `/forum/index.php` of each mirror) through the
   candidates, and an exit must reach all of them (`LEASE_UPSTREAMS` are the
   baseline to beat, by `LEASE_PREFER_UPSTREAM_MARGIN`); no cookies or
-  credentials take part. This needs a pool that takes a list in `probe_url`
+  credentials take part. With `LEASE_UPSTREAMS=none` the exit is always one of
+  the pool's proxies, and when none is suitable the traffic goes through
+  `SOCKS5_URL`. This needs a pool that takes a list in `probe_url`
   (newer than `b8bf49e`): when updating, update the pool first.
 * **The exit is kept.** The proxy asks for its last exit back
   (`prefer_egress`), and the pool refuses rather than silently moving the lease
@@ -271,7 +273,7 @@ scripts/test_indexer.py               end to end through Prowlarr
 | `LEASE_NAME` | `rutracker` | the lease's name |
 | `LEASE_CHECK_SECONDS` | `300` | how often the lease is renewed |
 | `LEASE_PROBE_URL` | `/forum/index.php` of each mirror | comma-separated, at most 5: what an exit must reach, all of it (probed anonymously) |
-| `LEASE_UPSTREAMS` | `awg-nl` | the pool's own upstreams a candidate must beat |
+| `LEASE_UPSTREAMS` | `awg-nl` | the pool's own upstreams a candidate must beat; `none`: only the pool's proxies may be the exit |
 | `LEASE_PREFER_UPSTREAM_MARGIN` | `1.5` | an upstream wins while at most this much slower than the best |
 | `LEASE_MIN_SWITCH_SECONDS` | `1800` | least time between two exits of the lease |
 | `LEASE_MAX_SWITCHES_PER_DAY` | `4` | moves onto a lease per 24 h (a new exit, or back from SOCKS5); past that, SOCKS5 |

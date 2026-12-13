@@ -44,6 +44,11 @@ def _list(name: str, default: str) -> list[str]:
     return [item.strip() for item in _text(name, default).split(",") if item.strip()]
 
 
+def _upstreams(name: str, default: str) -> list[str]:
+    """Like _list, but ``none`` is an empty list: an empty value means the default."""
+    return [] if _text(name, default).lower() == "none" else _list(name, default)
+
+
 def _probe_urls(name: str, mirrors: list[str]) -> list[str]:
     """The listed addresses, or the forum index of every mirror; the pool takes five at most."""
     urls = _list(name, "") or [f"{mirror}/forum/index.php" for mirror in mirrors]
@@ -112,8 +117,8 @@ LEASE_NAME = _text("LEASE_NAME", "rutracker")
 # LEASE_PROBE_URL is comma-separated.
 LEASE_PROBE_URLS = _probe_urls("LEASE_PROBE_URL", MIRRORS)
 # VPN exits of the pool that may be the lease's exit, and how much slower than the
-# fastest proxy (seconds) they may be and still win.
-LEASE_UPSTREAMS = _list("LEASE_UPSTREAMS", "awg-nl")
+# fastest proxy (seconds) they may be and still win. "none": no VPN exit.
+LEASE_UPSTREAMS = _upstreams("LEASE_UPSTREAMS", "awg-nl")
 LEASE_PREFER_UPSTREAM_MARGIN = _float("LEASE_PREFER_UPSTREAM_MARGIN", 1.5)
 # Every change of exit shows the account to the tracker from another address.
 LEASE_MIN_SWITCH_SECONDS = _int("LEASE_MIN_SWITCH_SECONDS", 1800)

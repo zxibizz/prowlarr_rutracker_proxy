@@ -153,6 +153,22 @@ class PutTest(_Configured):
         self.assertEqual((status["exit"], status["state"], status["generation"]), (A, "active", 1))
         self.assertEqual(status["last_put"], {"at": int(self.now), "result": "ok"})
 
+    def test_put_body_without_upstreams(self) -> None:
+        self.override(LEASE_UPSTREAMS=[])
+        self.started()
+        self.assertEqual(self.api.calls[0][3]["upstreams"], [])
+
+    def test_upstreams_setting(self) -> None:
+        for value, expected in (
+            ("none", []),
+            ("None", []),
+            (" none ", []),
+            ("awg-nl, awg-de", ["awg-nl", "awg-de"]),
+            ("", ["awg-nl"]),
+        ):
+            with mock.patch.dict(os.environ, {"LEASE_UPSTREAMS": value}):
+                self.assertEqual(config._upstreams("LEASE_UPSTREAMS", "awg-nl"), expected, value)
+
     def test_same_exit_is_no_event_whatever_the_generation(self) -> None:
         router = self.started()
         route = router.current()
