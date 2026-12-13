@@ -63,6 +63,8 @@ class Route:
         self.is_pool = is_pool
         # The lease's exit address; None on SOCKS5.
         self.exit = exit
+        # The pool's lease port for a browser; updated in place, a new port is not a switch.
+        self.port: int | None = None
 
     @classmethod
     def vpn(cls) -> "Route":
@@ -124,11 +126,13 @@ class Router:
         self._blocks: dict[str, tuple[float, float]] = {}
         self._last_forced = float("-inf")
         self._last_slow = float("-inf")
-        solver_used = config.FLARESOLVERR_ENABLED and config.FLARESOLVERR_URL
-        if self.enabled and solver_used and not config.FLARESOLVERR_LEASE_PROXY_URL:
+        solver_used = bool(config.FLARESOLVERR_ENABLED and config.FLARESOLVERR_URL)
+        # FlareSolverr's browser needs a lease port; only then is the pool asked for one.
+        self._wants_port = solver_used and bool(config.FLARESOLVERR_LEASE_PROXY_HOST)
+        if self.enabled and solver_used and not config.FLARESOLVERR_LEASE_PROXY_HOST:
             # The browser would win its clearance through SOCKS5 while the requests use the pool.
             self.enabled = False
-            self._route_reason = "FLARESOLVERR_LEASE_PROXY_URL is empty"
+            self._route_reason = "FLARESOLVERR_LEASE_PROXY_HOST is empty"
             log.warning("%s; not taking a lease, using SOCKS5 only", self._route_reason)
         if self.enabled:
             self._load()
@@ -215,6 +219,8 @@ class Router:
                 "max_switches_per_day": config.LEASE_MAX_SWITCHES_PER_DAY,
                 "ttl": config.LEASE_TTL,
             }
+            if self._wants_port:
+                body["port"] = True
             try:
                 self._apply(self._call("PUT", "", body))
                 result = "ok"
@@ -325,16 +331,22 @@ class Router:
             self._state = reply["state"]
             self._reason = str(reply.get("reason") or "")
             self._generation = reply.get("generation")
-            if self._state == "active":
-                switched = self._take_locked(reply["exit"])
-            else:
+            port = reply.get("port")
+            if type(port) is not int or not 0 < port < 65536:
+                port = None
+            if self._state != "active":
                 switched = self._fall_back_locked(f"lease {self._state}")
+            elif self._wants_port and port is None:
+                switched = self._fall_back_locked(f"pool gave no lease port: {self._reason}")
+            else:
+                switched = self._take_locked(reply["exit"], port)
         if switched:
             self._notify(*switched)
 
-    def _take_locked(self, exit: str) -> tuple[Route, Route] | None:
+    def _take_locked(self, exit: str, port: int | None) -> tuple[Route, Route] | None:
         """Move to the lease's exit, unless it is blocked or the day's changes are used up."""
         if self._current.is_pool and self._current.exit == exit:
+            self._current.port = port
             self._route_reason = ""
             return None
         now = self._clock()
@@ -350,7 +362,9 @@ class Router:
         self._exit = exit
         self._save_locked()
         self._route_reason = ""
-        return self._switch_locked(Route.lease(exit), self._reason or "lease")
+        route = Route.lease(exit)
+        route.port = port
+        return self._switch_locked(route, self._reason or "lease")
 
     def _block_locked(self, exit: str, now: float) -> None:
         length = self._blocks[exit][0] * 2 if exit in self._blocks else config.LEASE_CHECK_SECONDS

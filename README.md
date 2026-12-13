@@ -100,9 +100,8 @@ Everything then goes through `POOL_URL` as `LEASE_NAME` with the password
 `lease`: a request leaves by the lease's exit or the pool refuses it, which it
 does without an active lease (after its restart, an expiry or a loss) until the
 proxy's next `PUT` takes one again. The `egress=<exit>` password is no longer
-used. This needs a pool that knows the `lease` password: any version with
-`STATE_FILE` does, an older one with only `LEASE_PORTS` may not and would not be
-strict. With `POOL_API_URL` empty, or while
+used. This needs a pool that knows the `lease` password (any version with
+`STATE_FILE` does; an older one would not be strict). With `POOL_API_URL` empty, or while
 the lease is lost or refused, the SOCKS5 tunnel (`SOCKS5_URL`) carries the
 traffic as before.
 
@@ -129,18 +128,26 @@ The account stays out of the choice:
 
 FlareSolverr's browser must leave from the same address as the requests that
 carry its clearance. FlareSolverr's Chrome cannot use a proxy that wants a
-login: it silently goes out directly. So `FLARESOLVERR_LEASE_PROXY_URL` points
-not at the pool's login port but at a lease port without a login, which the pool
-binds to this lease (its `LEASE_PORTS`, e.g. `8090=rutracker`): connections
-there leave through the lease's current exit or are refused. On SOCKS5 the
-browser uses `SOCKS5_URL`.
+login: it silently goes out directly. So the browser is given not the pool's
+login port but a lease port without a login: the proxy asks for one with
+`"port": true` in its `PUT`, the pool picks it from its `LEASE_PORT_RANGE` and
+binds it to this lease, and connections there leave through the lease's current
+exit or are refused. `FLARESOLVERR_LEASE_PROXY_HOST` is the pool's host as the
+browser reaches it; the port comes from the pool's reply. When the reply has no
+port (no `LEASE_PORT_RANGE`, or no free port in it), the lease is not used: the
+proxy stays on SOCKS5 and gives the reason in `/status`. On SOCKS5 the browser
+uses `SOCKS5_URL`.
+
+This needs a pool version that knows the `port` field, with `LEASE_PORT_RANGE`
+set. **Upgrade the pool first, then this proxy:** an older pool rejects the
+unknown field.
 
 Browser sessions are off by default (`FLARESOLVERR_SESSION_TTL_MINUTES=0`), so
 every solve carries its proxy. FlareSolverr recreates a lost or expired session
 without a proxy, and that browser would go out directly; a value above `0`
 reuses the browser but accepts this risk.
 
-While FlareSolverr is enabled and `FLARESOLVERR_LEASE_PROXY_URL` is empty, **no
+While FlareSolverr is enabled and `FLARESOLVERR_LEASE_PROXY_HOST` is empty, **no
 lease is taken at all**: the browser would leave through SOCKS5 while the
 requests used the pool. The proxy stays on SOCKS5, logs a warning at start and
 gives the reason in `/status`.
@@ -264,7 +271,7 @@ scripts/test_indexer.py               end to end through Prowlarr
 | `LEASE_TTL` | `1800` | the lease expires this long after its last renewal |
 | `ROUTE_FAIL_STREAK` | `2` | failures in a row through the lease before falling back to SOCKS5 |
 | `ROUTE_SLOW_SECONDS` / `ROUTE_SLOW_STREAK` | `8` / `3` | this many slower requests in a row ask the pool for a faster exit |
-| `FLARESOLVERR_LEASE_PROXY_URL` | — | proxy for FlareSolverr's browser on a lease: the pool's lease port without a login (the pool's `LEASE_PORTS`). Empty with FlareSolverr enabled means no lease, SOCKS5 only |
+| `FLARESOLVERR_LEASE_PROXY_HOST` | — | the pool's host as FlareSolverr's browser reaches it, e.g. `pool` (no scheme, no port; the pool hands out the port). Empty with FlareSolverr enabled means no lease, SOCKS5 only |
 | `FLARESOLVERR_URL` | `http://flaresolverr:8191` | set empty, or `FLARESOLVERR_ENABLED=false`, to disable |
 | `FLARESOLVERR_TIMEOUT_MS` | `60000` | per-solve budget |
 | `FLARESOLVERR_SESSION_TTL_MINUTES` | `0` | `0` launches a fresh browser per solve. Above `0` a session is reused, but one that FlareSolverr lost or expired comes back without a proxy |

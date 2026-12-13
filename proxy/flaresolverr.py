@@ -84,6 +84,8 @@ class FlareSolverr:
         # The lease exit the browser session was created on: a clearance only
         # counts from the address that won it, so a new exit needs a new browser.
         self._session_exit: str | None = None
+        # The proxy that session was created with; the pool may hand out another lease port.
+        self._session_proxy: dict | None = None
         self._http = requests.Session()
         self._http.trust_env = False
 
@@ -109,11 +111,12 @@ class FlareSolverr:
         if route is _CURRENT:
             route = self._route()
         exit_ip = self._lease_exit(route)
-        if exit_ip and config.FLARESOLVERR_LEASE_PROXY_URL:
+        port = getattr(route, "port", None)
+        if exit_ip and port and config.FLARESOLVERR_LEASE_PROXY_HOST:
             # The pool's lease port asks for no login and leaves through the
             # lease's current exit or refuses. Chrome under FlareSolverr cannot
             # log in to a proxy: it would silently go direct.
-            return {"url": config.FLARESOLVERR_LEASE_PROXY_URL}
+            return {"url": f"http://{config.FLARESOLVERR_LEASE_PROXY_HOST}:{port}"}
         if not config.SOCKS5_URL:
             return None
         # Chrome's --proxy-server has no socks5h scheme and fails the whole
@@ -144,23 +147,27 @@ class FlareSolverr:
     def _ensure_session(self, route: Any = _CURRENT) -> str | None:
         """A reused browser session turns 'launch Chrome per solve' into 'reuse a tab'.
 
-        The session is bound to the lease exit it was created on; when the exit
-        has changed since (a switch raced the solve), it is replaced.
+        The session is bound to the lease exit and proxy it was created with; when
+        either has changed since (a switch raced the solve), it is replaced.
         """
         if config.FLARESOLVERR_SESSION_TTL_MINUTES <= 0:
             return None
         if route is _CURRENT:
             route = self._route()
         exit_ip = self._lease_exit(route)
-        if self._session_id and self.route_fn is not None and exit_ip != self._session_exit:
-            log.info("the exit changed (%s -> %s); replacing the FlareSolverr session", self._session_exit, exit_ip)
-            self.destroy()
+        proxy = self._proxy_block(route)
+        if self._session_id and self.route_fn is not None:
+            if exit_ip != self._session_exit:
+                log.info("the exit changed (%s -> %s); replacing the FlareSolverr session", self._session_exit, exit_ip)
+                self.destroy()
+            elif proxy != self._session_proxy:
+                log.info("the browser's proxy changed; replacing the FlareSolverr session")
+                self.destroy()
         if self._session_id:
             return self._session_id
 
         session_id = f"rutracker-{uuid.uuid4().hex[:8]}"
         payload: dict = {"cmd": "sessions.create", "session": session_id}
-        proxy = self._proxy_block(route)
         if proxy:
             payload["proxy"] = proxy
         try:
@@ -170,6 +177,7 @@ class FlareSolverr:
             return None
         self._session_id = session_id
         self._session_exit = exit_ip
+        self._session_proxy = proxy
         log.info("created FlareSolverr session %s", session_id)
         return session_id
 

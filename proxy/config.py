@@ -32,6 +32,14 @@ def _float(name: str, default: float) -> float:
         return default
 
 
+def _host(name: str) -> str:
+    """A bare host name or IPv4 address; anything else stops the start."""
+    host = _text(name, "")
+    if any(char in ":/@" or char.isspace() for char in host):
+        raise SystemExit(f"{name} must be a host name without a scheme or a port")
+    return host
+
+
 def _list(name: str, default: str) -> list[str]:
     return [item.strip() for item in _text(name, default).split(",") if item.strip()]
 
@@ -112,10 +120,11 @@ LEASE_STATE_PATH = os.path.join(STATE_DIR, "lease.json")
 
 # ------------------------------------------------------------------ flaresolverr
 FLARESOLVERR_URL = _text("FLARESOLVERR_URL", "http://flaresolverr:8191").rstrip("/")
-# The proxy FlareSolverr's browser is given on a pool lease: the pool's lease
-# port, which takes no login (one of the pool's LEASE_PORTS). Without it no lease is taken while
-# FlareSolverr is enabled. On SOCKS5 the browser uses SOCKS5_URL.
-FLARESOLVERR_LEASE_PROXY_URL = _text("FLARESOLVERR_LEASE_PROXY_URL", "")
+# The pool's host as FlareSolverr's browser reaches it, without a port: on a pool
+# lease the browser is given the lease port the pool hands out, which takes no
+# login. Without it no lease is taken while FlareSolverr is enabled. On SOCKS5
+# the browser uses SOCKS5_URL.
+FLARESOLVERR_LEASE_PROXY_HOST = _host("FLARESOLVERR_LEASE_PROXY_HOST")
 FLARESOLVERR_TIMEOUT_MS = _int("FLARESOLVERR_TIMEOUT_MS", 60000)
 # 0 = no browser sessions, the proxy goes with every request. A session that
 # FlareSolverr has lost or expired is recreated by it without a proxy, so the

@@ -9,6 +9,7 @@ import stat
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 os.environ.setdefault("RUTRACKER_MIRRORS", "https://rutracker.org,https://rutracker.net")
@@ -18,6 +19,7 @@ import requests  # noqa: E402
 from requests.adapters import BaseAdapter  # noqa: E402
 
 from proxy import config  # noqa: E402
+from proxy.flaresolverr import FlareSolverr  # noqa: E402
 from proxy.lease import Route, Router  # noqa: E402
 from proxy.upstream import RouteFailed, Upstream  # noqa: E402
 
@@ -60,7 +62,9 @@ class _PoolApi(ThreadingHTTPServer):
 
 
 def lease(exit: str | None = A, state: str = "active", reason: str = "", generation: int = 1) -> dict:
-    return {"name": "rutracker", "state": state, "exit": exit, "reason": reason, "generation": generation}
+    return {
+        "name": "rutracker", "state": state, "exit": exit, "reason": reason, "generation": generation, "port": 8090,
+    }
 
 
 class _Configured(unittest.TestCase):
@@ -83,7 +87,7 @@ class _Configured(unittest.TestCase):
         self.addCleanup(self.api.shutdown)
         settings = dict(
             POOL_URL="http://pool.test:8080",
-            FLARESOLVERR_LEASE_PROXY_URL="http://pool.test:8082",
+            FLARESOLVERR_LEASE_PROXY_HOST="pool.test",
             FLARESOLVERR_ENABLED=True,
             FLARESOLVERR_URL="http://flaresolverr.test:8191",
             POOL_API_URL=f"http://127.0.0.1:{self.api.server_address[1]}",
@@ -133,6 +137,7 @@ class PutTest(_Configured):
             "min_switch_seconds": 1800,
             "max_switches_per_day": 4,
             "ttl": 1800,
+            "port": True,
         })
         route = router.current()
         self.assertTrue(route.is_pool)
@@ -433,7 +438,7 @@ class FlappingTest(_Configured):
 
 
 class BrowserProxyRequiredTest(_Configured):
-    overrides = {"FLARESOLVERR_LEASE_PROXY_URL": ""}
+    overrides = {"FLARESOLVERR_LEASE_PROXY_HOST": ""}
 
     def test_no_lease_without_a_proxy_for_the_browser(self) -> None:
         with open(config.LEASE_STATE_PATH, "w", encoding="utf-8") as handle:
@@ -446,12 +451,73 @@ class BrowserProxyRequiredTest(_Configured):
         self.assertIs(router.current(), router.vpn)
         status = router.status()
         self.assertFalse(status["enabled"])
-        self.assertIn("FLARESOLVERR_LEASE_PROXY_URL", status["route_reason"])
+        self.assertIn("FLARESOLVERR_LEASE_PROXY_HOST", status["route_reason"])
         self.assertEqual(self.api.calls, [])
 
     def test_without_flaresolverr_there_is_no_browser_to_worry_about(self) -> None:
         self.override(FLARESOLVERR_ENABLED=False)
         self.assertEqual(self.started().current().exit, A)
+        self.assertNotIn("port", self.api.calls[0][3])
+
+
+class LeasePortTest(_Configured):
+    def browser_proxy(self, router: Router) -> dict | None:
+        return FlareSolverr(route_fn=router.current)._proxy_block()
+
+    def test_the_port_of_the_reply_is_the_browsers_proxy(self) -> None:
+        router = self.started()
+        self.assertEqual(self.browser_proxy(router), {"url": "http://pool.test:8090"})
+
+    def test_a_new_port_is_not_a_change_of_exit(self) -> None:
+        router = self.started()
+        route = router.current()
+        self.api.reply = {**lease(A), "port": 8091}
+        router.refresh()
+        self.assertIs(router.current(), route)
+        self.assertEqual(self.browser_proxy(router), {"url": "http://pool.test:8091"})
+        self.assertEqual(self.events, [(None, A)])
+        self.assertEqual(self.saved(), {"exit": A, "switches": []})
+
+    def test_no_port_means_socks5_with_the_pools_reason(self) -> None:
+        self.api.reply = {**lease(A, reason="no free lease port"), "port": None}
+        router = self.router()
+        router.start()
+        self.assertIs(router.current(), router.vpn)
+        self.assertEqual(router.status()["route_reason"], "pool gave no lease port: no free lease port")
+        self.assertFalse(os.path.exists(config.LEASE_STATE_PATH))
+
+    def test_a_port_that_goes_away_drops_the_lease_route(self) -> None:
+        router = self.started()
+        self.api.reply = {**lease(A), "port": None}
+        router.refresh()
+        self.assertIs(router.current(), router.vpn)
+
+    def test_a_restored_route_keeps_its_exit_and_has_no_port_until_an_answer(self) -> None:
+        with open(config.LEASE_STATE_PATH, "w", encoding="utf-8") as handle:
+            json.dump({"exit": A, "switches": []}, handle)
+        self.api.reply = 503
+        router = self.router()
+        router.start()
+        self.assertEqual(router.current().exit, A)
+        self.assertEqual(self.browser_proxy(router), None)
+        self.api.reply = lease(A)
+        router.refresh()
+        self.assertEqual(self.browser_proxy(router), {"url": "http://pool.test:8090"})
+        self.assertEqual(self.events, [])
+
+
+class LeaseHostTest(unittest.TestCase):
+    def test_a_bare_host_is_accepted(self) -> None:
+        for value in ("", "pool", " pool.test ", "10.0.0.1"):
+            with mock.patch.dict(os.environ, {"FLARESOLVERR_LEASE_PROXY_HOST": value}):
+                self.assertEqual(config._host("FLARESOLVERR_LEASE_PROXY_HOST"), value.strip())
+
+    def test_a_scheme_or_a_port_stops_the_start(self) -> None:
+        for value in ("http://pool", "pool:8090", "pool/", "user@pool"):
+            with mock.patch.dict(os.environ, {"FLARESOLVERR_LEASE_PROXY_HOST": value}):
+                with self.assertRaises(SystemExit) as caught:
+                    config._host("FLARESOLVERR_LEASE_PROXY_HOST")
+            self.assertIn("without a scheme or a port", str(caught.exception))
 
 
 class SaveTest(_Configured):
