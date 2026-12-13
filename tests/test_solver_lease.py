@@ -15,7 +15,7 @@ os.environ.setdefault("RUTRACKER_MIRRORS", "https://rutracker.org,https://rutrac
 os.environ.setdefault("SOCKS5_URL", "")
 
 from proxy import config  # noqa: E402
-from proxy.flaresolverr import FlareSolverr  # noqa: E402
+from proxy.flaresolverr import FlareSolverr, FlareSolverrError  # noqa: E402
 from proxy.session import CaptchaRequired, LoginFailed, RuTrackerSession  # noqa: E402
 from proxy.upstream import Upstream  # noqa: E402
 
@@ -56,16 +56,12 @@ class ProxyBlockTest(ConfigCase):
         solver = FlareSolverr(route_fn=lambda: SOCKS)
         self.assertEqual(solver._proxy_block(), {"url": "socks5://tunnel.test:1080"})
 
-    def test_lease_without_an_exit_or_a_lease_port_falls_back_to_socks5(self) -> None:
-        self.assertEqual(FlareSolverr(route_fn=lambda: lease(None))._proxy_block(), {"url": "socks5://tunnel.test:1080"})
-        self.assertEqual(
-            FlareSolverr(route_fn=lambda: lease("203.0.113.7", None))._proxy_block(),
-            {"url": "socks5://tunnel.test:1080"},
-        )
+    def test_a_lease_without_a_port_or_a_host_is_refused(self) -> None:
+        with self.assertRaisesRegex(FlareSolverrError, "no browser port"):
+            FlareSolverr(route_fn=lambda: lease("203.0.113.7", None))._proxy_block()
         self.override(FLARESOLVERR_LEASE_PROXY_HOST="")
-        self.assertEqual(
-            FlareSolverr(route_fn=lambda: lease("203.0.113.7"))._proxy_block(), {"url": "socks5://tunnel.test:1080"}
-        )
+        with self.assertRaisesRegex(FlareSolverrError, "no browser port"):
+            FlareSolverr(route_fn=lambda: lease("203.0.113.7"))._proxy_block()
 
     def test_without_route_fn_it_is_socks5_as_before(self) -> None:
         self.assertEqual(FlareSolverr()._proxy_block(), {"url": "socks5://tunnel.test:1080"})
@@ -132,6 +128,17 @@ class SessionPerExitTest(ConfigCase):
         solver.solve("https://rutracker.org/forum/index.php")
         self.assertEqual(self.commands(), ["sessions.create", "request.get", "sessions.destroy", "sessions.create", "request.get"])
         self.assertEqual(self.posts[3]["proxy"], {"url": "socks5://tunnel.test:1080"})
+
+    def test_a_restored_lease_without_a_port_never_reaches_flaresolverr(self) -> None:
+        self.route = lease("203.0.113.7", None)
+        for socks in ("", "socks5h://tunnel.test:1080"):
+            for ttl in (0, 30):
+                with self.subTest(socks=socks, ttl=ttl):
+                    self.override(SOCKS5_URL=socks, FLARESOLVERR_SESSION_TTL_MINUTES=ttl)
+                    solver = self.solver(lambda: self.route)
+                    with self.assertRaisesRegex(FlareSolverrError, "no browser port"):
+                        solver.solve("https://rutracker.org/forum/index.php")
+                    self.assertEqual(self.posts, [])
 
     def test_without_route_fn_the_session_is_kept(self) -> None:
         solver = self.solver(None)

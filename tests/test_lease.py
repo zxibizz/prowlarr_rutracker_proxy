@@ -19,7 +19,7 @@ import requests  # noqa: E402
 from requests.adapters import BaseAdapter  # noqa: E402
 
 from proxy import config  # noqa: E402
-from proxy.flaresolverr import FlareSolverr  # noqa: E402
+from proxy.flaresolverr import FlareSolverr, FlareSolverrError  # noqa: E402
 from proxy.lease import Route, Router  # noqa: E402
 from proxy.upstream import RouteFailed, Upstream  # noqa: E402
 
@@ -499,11 +499,28 @@ class LeasePortTest(_Configured):
         router = self.router()
         router.start()
         self.assertEqual(router.current().exit, A)
-        self.assertEqual(self.browser_proxy(router), None)
+        with self.assertRaises(FlareSolverrError):
+            self.browser_proxy(router)
         self.api.reply = lease(A)
         router.refresh()
         self.assertEqual(self.browser_proxy(router), {"url": "http://pool.test:8090"})
         self.assertEqual(self.events, [])
+
+    def test_a_failed_put_forgets_the_port_until_one_succeeds(self) -> None:
+        router = self.started()
+        route = router.current()
+        for reply in (503, 400):
+            with self.subTest(reply=reply):
+                self.api.reply = reply
+                router.refresh()
+                self.assertIs(router.current(), route)
+                self.assertIsNone(route.port)
+                with self.assertRaisesRegex(FlareSolverrError, "no browser port"):
+                    self.browser_proxy(router)
+                self.api.reply = {**lease(A), "port": 8091}
+                router.refresh()
+                self.assertEqual(self.browser_proxy(router), {"url": "http://pool.test:8091"})
+        self.assertEqual(self.events, [(None, A)])
 
 
 class LeaseHostTest(unittest.TestCase):

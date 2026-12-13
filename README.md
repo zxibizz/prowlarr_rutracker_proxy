@@ -138,6 +138,10 @@ port (no `LEASE_PORT_RANGE`, or no free port in it), the lease is not used: the
 proxy stays on SOCKS5 and gives the reason in `/status`. On SOCKS5 the browser
 uses `SOCKS5_URL`.
 
+On a lease the browser never goes any other way. Until a `PUT` gives the port
+(right after a restart, while the pool's API fails or rejects the request) no
+challenge is solved: the solve fails with `pool lease has no browser port yet`.
+
 This needs a pool version that knows the `port` field, with `LEASE_PORT_RANGE`
 set. **Upgrade the pool first, then this proxy:** an older pool rejects the
 unknown field.

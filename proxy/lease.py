@@ -17,7 +17,8 @@ The account must not show up from many addresses, so:
   a lease counts, the way back from SOCKS5 to the same exit included. Exits are
   compared by address, never by the pool's generation number.
 * **A failing exit is left alone longer every time**, so the route does not flap.
-* **An unreachable API changes nothing.** The lease route stays in use.
+* **An unreachable API does not change the route.** The lease route stays in
+  use for requests; its lease port is forgotten until a ``PUT`` succeeds again.
 """
 
 from __future__ import annotations
@@ -227,6 +228,10 @@ class Router:
             except ApiError as exc:
                 result = str(exc)
                 log.warning("lease request failed, the route stays: %s", exc)
+                with self._lock:
+                    # The lease may expire meanwhile and its port go to another one.
+                    if self._current.is_pool:
+                        self._current.port = None
             with self._lock:
                 self._last_put = {"at": int(self._clock()), "result": result}
 

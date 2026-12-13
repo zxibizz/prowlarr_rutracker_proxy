@@ -110,9 +110,12 @@ class FlareSolverr:
     def _proxy_block(self, route: Any = _CURRENT) -> dict | None:
         if route is _CURRENT:
             route = self._route()
-        exit_ip = self._lease_exit(route)
-        port = getattr(route, "port", None)
-        if exit_ip and port and config.FLARESOLVERR_LEASE_PROXY_HOST:
+        if route is not None and getattr(route, "is_pool", False):
+            # No way round the lease: a clearance won from another address is
+            # useless and may overwrite the one that works.
+            port = getattr(route, "port", None)
+            if not port or not config.FLARESOLVERR_LEASE_PROXY_HOST:
+                raise FlareSolverrError("pool lease has no browser port yet")
             # The pool's lease port asks for no login and leaves through the
             # lease's current exit or refuses. Chrome under FlareSolverr cannot
             # log in to a proxy: it would silently go direct.
