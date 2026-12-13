@@ -131,6 +131,8 @@ The account stays out of the choice:
   as long after each further block, up to 6 hours, and ask the pool for another
   exit (`POST /sessions/<name>/slow`), which is used as soon as the pool gives
   one. A request that works after an hour on the exit starts the count over.
+  An exit where FlareSolverr solves the challenge on no mirror is given up the
+  same way at once, and the mirrors' cooldown is reset.
 
 FlareSolverr's browser must leave from the same address as the requests that
 carry its clearance. FlareSolverr's Chrome cannot use a proxy that wants a

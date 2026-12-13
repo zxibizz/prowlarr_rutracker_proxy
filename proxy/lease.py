@@ -180,12 +180,7 @@ class Router:
                 self._failures += 1
                 if self._failures >= config.ROUTE_FAIL_STREAK:
                     log.warning("%s failed %d times in a row; falling back to SOCKS5", route.name, self._failures)
-                    self._route_reason = "requests through the exit failed"
-                    switched = self._switch_locked(self.vpn, self._route_reason)
-                    self._block_locked(route.exit, now)
-                    if now - self._last_forced >= FORCED_PUT_SECONDS:
-                        self._last_forced = now
-                        job = self.report_failed
+                    switched, job = self._give_up_locked(route, "requests through the exit failed")
             else:
                 self._failures = 0
                 if now - self._since >= BLOCK_FORGIVE_SECONDS:
@@ -204,6 +199,23 @@ class Router:
         if job:
             self._spawn(job)
         return switched is not None
+
+    def note_blocked(self, route: Route, reason: str) -> bool:
+        """Give up on ``route``'s exit at once: it connects, but is of no use.
+
+        Returns True when this switched the route away from ``route``.
+        """
+        if not self.enabled:
+            return False
+        with self._lock:
+            if route is not self._current or not route.is_pool:
+                return False
+            log.warning("%s: %s; falling back to SOCKS5", route.name, reason)
+            switched, job = self._give_up_locked(route, reason)
+        self._notify(*switched)
+        if job:
+            self._spawn(job)
+        return True
 
     def refresh(self) -> None:
         """PUT the lease and follow the answer."""
@@ -400,6 +412,17 @@ class Router:
         route = Route.lease(exit)
         route.port = port
         return self._switch_locked(route, self._reason or "lease")
+
+    def _give_up_locked(self, route: Route, reason: str) -> tuple[tuple[Route, Route], Callable[[], None] | None]:
+        """Fall back to SOCKS5 and block the exit; returns the switch and the report to send."""
+        now = self._clock()
+        self._route_reason = reason
+        switched = self._switch_locked(self.vpn, reason)
+        self._block_locked(route.exit, now)
+        if now - self._last_forced < FORCED_PUT_SECONDS:
+            return switched, None
+        self._last_forced = now
+        return switched, self.report_failed
 
     def _block_locked(self, exit: str, now: float) -> None:
         length = self._blocks[exit][0] * 2 if exit in self._blocks else config.LEASE_CHECK_SECONDS

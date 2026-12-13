@@ -223,15 +223,18 @@ class RuTrackerSession:
             if not path or path.startswith("/forum/dl.php"):
                 path = INDEX_PATH
             mirror = mirror or self.upstream.active
+            # Read before the solve: a failure counts against the route it started on.
+            route = self.upstream.router.current()
             try:
                 cookies, user_agent = self.solver.solve(mirror + path)
             except (FlareSolverrError, Exception) as exc:  # noqa: BLE001 - surfaced to the caller
                 self.last_error = f"FlareSolverr: {exc}"
                 log.error("could not solve the challenge on %s: %s", mirror, exc)
                 if demote and isinstance(exc, ChallengeUnsolved):
-                    self.upstream.demote(mirror)
+                    self.upstream.challenge_failed(mirror, route)
                 return None
 
+            self.upstream.challenge_passed()
             # bb_session may come back too if the browser was already logged in.
             self.cf_cookies = {name: value for name, value in cookies.items() if name != "bb_session"}
             self.cf_by_mirror[mirror] = dict(self.cf_cookies)

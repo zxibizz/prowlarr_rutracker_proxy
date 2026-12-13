@@ -92,6 +92,8 @@ class Upstream:
         self._demoted_at = 0.0
         # Bumped on every switch made by demote().
         self.demotions = 0
+        # Mirrors whose challenge was not solved: mirror -> (route, when).
+        self._unsolved: dict[str, tuple[Route, float]] = {}
         self._state_lock = threading.Lock()
         self._gate_lock = threading.Lock()
         self._last_request = 0.0
@@ -206,6 +208,38 @@ class Upstream:
             self._failures = 0
             self.demotions += 1
             log.warning("%s cannot get past the challenge, switching to %s", mirror, self.mirrors[target])
+
+    def challenge_failed(self, mirror: str, route: Route) -> None:
+        """The challenge of ``mirror`` could not be solved through ``route``.
+
+        The mirror is demoted. When no mirror's challenge can be solved through
+        a pool exit, the exit is at fault: it is given up and the mirrors start
+        over, so the new way out is tried without waiting out a cooldown.
+        """
+        self.demote(mirror)
+        if not route.is_pool:
+            return
+        with self._state_lock:
+            now = time.time()
+            self._unsolved[mirror] = (route, now)
+            ttl = config.MIRROR_RECHECK_SECONDS
+            for name in self.mirrors:
+                failed_through, at = self._unsolved.get(name, (None, 0.0))
+                if failed_through is not route or (ttl > 0 and now - at >= ttl):
+                    return
+        if not self.router.note_blocked(route, "Cloudflare challenge failed through the exit"):
+            return
+        with self._state_lock:
+            self._unsolved.clear()
+            self._index = 0
+            self._failures = 0
+            self._demoted_at = 0.0
+            self.demotions += 1
+
+    def challenge_passed(self) -> None:
+        """A challenge was solved, so the way out can pass Cloudflare."""
+        with self._state_lock:
+            self._unsolved.clear()
 
     def _note_success(self, mirror: str) -> None:
         with self._state_lock:

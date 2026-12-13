@@ -19,12 +19,14 @@ import requests  # noqa: E402
 from requests.adapters import BaseAdapter  # noqa: E402
 
 from proxy import config  # noqa: E402
-from proxy.flaresolverr import FlareSolverr, FlareSolverrError  # noqa: E402
+from proxy.flaresolverr import ChallengeUnsolved, FlareSolverr, FlareSolverrError  # noqa: E402
 from proxy.lease import Route, Router  # noqa: E402
+from proxy.session import RuTrackerSession  # noqa: E402
 from proxy.upstream import RouteFailed, Upstream  # noqa: E402
 
 TOKEN = "test-token-1234567890"
 A, B, C = "203.0.113.1", "203.0.113.2", "203.0.113.3"
+ORG, NET = "https://rutracker.org", "https://rutracker.net"
 
 
 class _PoolApi(ThreadingHTTPServer):
@@ -701,6 +703,76 @@ class UpstreamOnRouteTest(_Configured):
         self.assertEqual(self.calls, ["pool"], "neither resent through SOCKS5 nor tried on the other mirror")
         self.assertEqual(self.up.active, "https://rutracker.org")
         self.assertEqual(self.up._failures, 0)
+
+
+class ChallengeThroughExitTest(_Configured):
+    def setUp(self) -> None:
+        super().setUp()
+        self.override(STATE_PATH=os.path.join(os.path.dirname(config.LEASE_STATE_PATH), "session.json"))
+        self.solvable: set[str] = set()
+        self.solved: list[str] = []
+        self.route_router = self.started()
+        self.api.reply = lease(B)
+        self.up = Upstream(self.route_router)
+        self.session = RuTrackerSession(self.up, self)
+
+    def solve(self, url: str) -> tuple[dict[str, str], str]:
+        mirror = url.split("/forum/")[0]
+        self.solved.append(mirror)
+        if mirror not in self.solvable:
+            raise ChallengeUnsolved("Timeout after 60.0 seconds")
+        return {"cf_clearance": "C"}, "UA"
+
+    def destroy(self) -> None:
+        pass
+
+    def refresh(self) -> str | None:
+        return self.session.refresh_clearance(path="/forum/tracker.php", demote=True)
+
+    def posts(self) -> list[str]:
+        return [path for method, path, _, _ in self.api.calls if method == "POST"]
+
+    def test_no_mirror_passing_gives_up_the_exit(self) -> None:
+        self.assertIsNone(self.refresh())
+        self.assertEqual(self.route_router.current().exit, A)
+        self.assertEqual(self.posts(), [])
+        self.assertIsNone(self.refresh())
+        self.assertEqual(self.solved, [ORG, NET])
+        # the pool answered the report with another exit
+        self.assertEqual(self.posts(), ["/sessions/rutracker/slow"])
+        self.assertEqual(self.events[1:], [(A, None), (None, B)])
+        self.assertIn(A, self.route_router._blocks)
+        # no cooldown is left: the new exit starts with the preferred mirror
+        self.assertEqual(self.up.active, ORG)
+        self.assertEqual(self.up._demoted_at, 0.0)
+
+    def test_the_fallback_is_socks5_while_the_pool_keeps_the_exit(self) -> None:
+        self.api.reply = lease(A)
+        self.refresh()
+        self.refresh()
+        self.assertIs(self.route_router.current(), self.route_router.vpn)
+        self.assertEqual(self.posts(), ["/sessions/rutracker/slow"])
+
+    def test_one_mirror_passing_keeps_the_exit(self) -> None:
+        self.solvable = {NET}
+        self.assertIsNone(self.refresh())
+        self.assertEqual(self.refresh(), NET)
+        self.solvable = set()
+        # the pass cleared the earlier failure of ORG, so NET alone is not enough
+        self.assertIsNone(self.refresh())
+        self.assertEqual(self.route_router.current().exit, A)
+        self.assertEqual(self.posts(), [])
+
+    def test_through_socks5_only_the_mirror_is_demoted(self) -> None:
+        self.api.reply = lease(A, state="lost")
+        self.route_router.refresh()
+        self.refresh()
+        self.refresh()
+        self.assertEqual(self.solved, [ORG, NET])
+        self.assertEqual(self.up.active, NET)
+        self.assertGreater(self.up._demoted_at, 0.0)
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.route_router._blocks, {})
 
 
 if __name__ == "__main__":
