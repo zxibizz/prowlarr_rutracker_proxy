@@ -15,7 +15,7 @@ os.environ.setdefault("RUTRACKER_MIRRORS", "https://rutracker.org,https://rutrac
 os.environ.setdefault("SOCKS5_URL", "")
 
 from proxy import config  # noqa: E402
-from proxy.flaresolverr import FlareSolverr, FlareSolverrError  # noqa: E402
+from proxy.flaresolverr import ChallengeUnsolved, FlareSolverr, FlareSolverrError  # noqa: E402
 from proxy.session import CaptchaRequired, LoginFailed, RuTrackerSession  # noqa: E402
 from proxy.upstream import Upstream  # noqa: E402
 
@@ -139,6 +139,28 @@ class SessionPerExitTest(ConfigCase):
                     with self.assertRaisesRegex(FlareSolverrError, "no browser port"):
                         solver.solve("https://rutracker.org/forum/index.php")
                     self.assertEqual(self.posts, [])
+
+    def test_a_solve_without_a_clearance_cookie_is_a_failure(self) -> None:
+        solver = self.solver(lambda: self.route)
+        for message, cookies, fails in (
+            ("Challenge solved!", [], True),
+            ("Challenge solved!", ["bb_guid"], True),
+            ("Challenge solved!", ["cf_clearance"], False),
+            ("Challenge solved!", ["__ddg1_"], False),
+            ("Challenge not detected!", [], False),
+        ):
+            with self.subTest(message=message, cookies=cookies):
+                solver._post = lambda payload: {
+                    "status": "ok",
+                    "message": message,
+                    "solution": {"cookies": [{"name": name, "value": "x"} for name in cookies], "userAgent": "UA"},
+                }
+                if not fails:
+                    self.assertEqual(set(solver.solve("https://rutracker.org/forum/tracker.php")[0]), set(cookies))
+                    continue
+                with self.assertRaises(ChallengeUnsolved) as caught:
+                    solver.solve("https://rutracker.org/forum/tracker.php")
+                self.assertTrue(caught.exception.blames_exit)
 
     def test_without_route_fn_the_session_is_kept(self) -> None:
         solver = self.solver(None)

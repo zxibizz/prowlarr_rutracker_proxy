@@ -30,6 +30,9 @@ from . import config
 
 log = logging.getLogger("flaresolverr")
 
+# What passing a challenge earns: Cloudflare's cookie or DDoS-Guard's.
+CLEARANCE_PREFIXES = ("cf_clearance", "__ddg")
+
 _CURRENT = object()  # "ask route_fn" - None is a valid route (no route at all)
 
 CHALLENGE_STATUSES = {403, 429, 503}
@@ -240,6 +243,13 @@ class FlareSolverr:
             for cookie in solution.get("cookies") or []
             if cookie.get("name")
         }
+        # When the way out dies in the middle of a solve, the interstitial gives way to
+        # the browser's own error page, which FlareSolverr takes for a pass.
+        solved = "challenge solved" in str(body.get("message") or "").lower()
+        if solved and not any(name.startswith(CLEARANCE_PREFIXES) for name in cookies):
+            if session_id:
+                self.destroy()
+            raise ChallengeUnsolved("Cloudflare challenge reported solved, but without a clearance cookie")
         user_agent = solution.get("userAgent") or config.DEFAULT_USER_AGENT
         log.info("FlareSolverr returned %d cookie(s)", len(cookies))
         return cookies, user_agent

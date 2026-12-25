@@ -46,6 +46,8 @@ FORCED_PUT_SECONDS = 60.0
 DAY_SECONDS = 86400.0
 # A failing exit is blocked for LEASE_CHECK_SECONDS, twice as long each next time
 # up to the maximum; a request that works after this long on it starts over.
+# An exit Cloudflare holds back connects well and will not get better in minutes: its first block is longer.
+CHALLENGE_BLOCK_SECONDS = 3600.0
 BLOCK_MAX_SECONDS = 6 * 3600.0
 BLOCK_FORGIVE_SECONDS = 3600.0
 STATES = ("active", "lost", "unavailable", "deleted")
@@ -211,7 +213,7 @@ class Router:
             if route is not self._current or not route.is_pool:
                 return False
             log.warning("%s: %s; falling back to SOCKS5", route.name, reason)
-            switched, job = self._give_up_locked(route, reason)
+            switched, job = self._give_up_locked(route, reason, CHALLENGE_BLOCK_SECONDS)
         self._notify(*switched)
         if job:
             self._spawn(job)
@@ -235,8 +237,10 @@ class Router:
             if self._wants_port:
                 body["port"] = True
             try:
-                self._apply(self._call("PUT", "", body))
+                reply = self._call("PUT", "", body)
+                self._apply(reply)
                 result = "ok"
+                self._refuse_blocked(reply)
             except ApiError as exc:
                 result = str(exc)
                 log.warning("lease request failed, the route stays: %s", exc)
@@ -246,6 +250,24 @@ class Router:
                         self._current.port = None
             with self._lock:
                 self._last_put = {"at": int(self._clock()), "result": result}
+
+    def _refuse_blocked(self, reply: dict) -> None:
+        """Ask for another exit when the pool holds one that is blocked here (_api_lock is held).
+
+        The report made when it was given up may have been refused (min_switch_seconds);
+        without another one the route would stay on SOCKS5 until the block ends.
+        """
+        with self._lock:
+            if reply["state"] != "active" or not self._blocked_locked(reply["exit"]):
+                return
+            self._prune_locked()
+            if len(self._switches) >= config.LEASE_MAX_SWITCHES_PER_DAY:
+                return
+        try:
+            log.info("the pool holds an exit that failed; asking for another one")
+            self._apply(self._call("POST", "/slow"))
+        except ApiError as exc:
+            log.warning("could not report a failing exit, the route stays: %s", exc)
 
     def report_slow(self) -> None:
         """Tell the pool the exit is slow and follow the answer.
@@ -396,8 +418,7 @@ class Router:
             self._current.port = port
             self._route_reason = ""
             return None
-        now = self._clock()
-        if exit in self._blocks and now < self._blocks[exit][1]:
+        if self._blocked_locked(exit):
             return self._fall_back_locked("requests through the exit failed")
         # Here the address the tracker sees changes: another exit, or back from
         # SOCKS5 to the same one. Only the first exit ever taken is free.
@@ -405,7 +426,7 @@ class Router:
             self._prune_locked()
             if len(self._switches) >= config.LEASE_MAX_SWITCHES_PER_DAY:
                 return self._fall_back_locked(f"{exit} refused: {len(self._switches)} changes of exit in 24 hours")
-            self._switches.append(now)
+            self._switches.append(self._clock())
         self._exit = exit
         self._save_locked()
         self._route_reason = ""
@@ -413,20 +434,25 @@ class Router:
         route.port = port
         return self._switch_locked(route, self._reason or "lease")
 
-    def _give_up_locked(self, route: Route, reason: str) -> tuple[tuple[Route, Route], Callable[[], None] | None]:
+    def _give_up_locked(
+        self, route: Route, reason: str, least: float = 0.0
+    ) -> tuple[tuple[Route, Route], Callable[[], None] | None]:
         """Fall back to SOCKS5 and block the exit; returns the switch and the report to send."""
         now = self._clock()
         self._route_reason = reason
         switched = self._switch_locked(self.vpn, reason)
-        self._block_locked(route.exit, now)
+        self._block_locked(route.exit, now, least)
         if now - self._last_forced < FORCED_PUT_SECONDS:
             return switched, None
         self._last_forced = now
         return switched, self.report_failed
 
-    def _block_locked(self, exit: str, now: float) -> None:
+    def _blocked_locked(self, exit: str) -> bool:
+        return exit in self._blocks and self._clock() < self._blocks[exit][1]
+
+    def _block_locked(self, exit: str, now: float, least: float = 0.0) -> None:
         length = self._blocks[exit][0] * 2 if exit in self._blocks else config.LEASE_CHECK_SECONDS
-        length = min(length, BLOCK_MAX_SECONDS)
+        length = min(max(length, least), BLOCK_MAX_SECONDS)
         self._blocks[exit] = (length, now + length)
 
     def _fall_back_locked(self, reason: str) -> tuple[Route, Route] | None:

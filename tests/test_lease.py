@@ -473,6 +473,25 @@ class FlappingTest(_Configured):
         self.assertEqual([back - failed for failed, back in zip(failed_at, returns)], [300, 600, 1200, 2400])
         self.assertIs(router.current(), router.vpn)
 
+    def test_a_blocked_exit_the_pool_holds_is_reported_again(self) -> None:
+        router = self.started()
+        self.api.reply = lease(A, reason="not switched: min_switch_seconds, 47 s left")
+        self.fail(router)
+        self.assertIs(router.current(), router.vpn)
+        calls = len(self.api.calls)
+        self.now += 100
+        original = router._call
+
+        def call(method: str, suffix: str, body: dict | None = None) -> dict:
+            if method == "POST":
+                self.api.reply = lease(B)
+            return original(method, suffix, body)
+
+        with mock.patch.object(router, "_call", side_effect=call):
+            router.refresh()
+        self.assertEqual([c[0] for c in self.api.calls[calls:]], ["PUT", "POST"])
+        self.assertEqual(router.current().exit, B)
+
     def test_the_block_doubles_up_to_six_hours(self) -> None:
         self.override(LEASE_MAX_SWITCHES_PER_DAY=100)
         router = self.started()
@@ -746,6 +765,18 @@ class ChallengeThroughExitTest(_Configured):
         # no cooldown is left: the new exit starts with the preferred mirror
         self.assertEqual(self.up.active, ORG)
         self.assertEqual(self.up._demoted_at, 0.0)
+
+    def test_an_exit_cloudflare_holds_back_is_blocked_for_an_hour(self) -> None:
+        self.api.reply = lease(A)
+        self.refresh()
+        self.refresh()
+        self.assertEqual(self.route_router._blocks[A][0], 3600)
+        self.now += 3599
+        self.route_router.refresh()
+        self.assertFalse(self.route_router.current().is_pool)
+        self.now += 1
+        self.route_router.refresh()
+        self.assertEqual(self.route_router.current().exit, A)
 
     def test_the_fallback_is_socks5_while_the_pool_keeps_the_exit(self) -> None:
         self.api.reply = lease(A)
