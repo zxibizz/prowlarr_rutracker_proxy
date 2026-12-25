@@ -766,6 +766,41 @@ class ChallengeThroughExitTest(_Configured):
         self.assertEqual(self.up.active, ORG)
         self.assertEqual(self.up._demoted_at, 0.0)
 
+    def test_a_cooldown_begun_on_another_exit_does_not_keep_a_bad_one(self) -> None:
+        self.assertIsNone(self.refresh())  # ORG fails through A, its cooldown begins
+        self.route_router.refresh()  # the pool moves the lease to B
+        self.assertEqual(self.route_router.current().exit, B)
+        self.assertIsNone(self.refresh())  # NET fails through B
+        self.assertEqual(self.route_router.current().exit, B, "ORG has not been tried through B")
+        self.assertEqual(self.up.active, ORG)
+        self.api.reply = lease(A)
+        self.assertIsNone(self.refresh())
+        self.assertEqual(self.solved, [ORG, NET, ORG])
+        self.assertEqual(self.posts(), ["/sessions/rutracker/slow"])
+        self.assertIn(B, self.route_router._blocks)
+        self.assertEqual(self.route_router.current().exit, A)
+
+    def test_a_cooldown_begun_on_the_same_exit_is_kept(self) -> None:
+        self.refresh()  # ORG fails through A
+        self.answer("/forum/tracker.php?nm=x")  # NET serves searches
+        self.refresh()  # NET fails once
+        self.assertEqual(self.up.active, NET)
+
+    def test_a_cooldown_begun_by_connection_failures_is_kept(self) -> None:
+        for _ in range(config.MIRROR_FAIL_THRESHOLD):
+            self.up._note_failure(ORG)
+        self.refresh()
+        self.assertEqual(self.solved, [NET])
+        self.assertEqual(self.up.active, NET)
+
+    def test_a_solve_begun_on_a_left_exit_does_not_end_the_cooldown(self) -> None:
+        old = self.route_router.current()
+        self.route_router.refresh()
+        self.assertEqual(self.route_router.current().exit, B)
+        self.refresh()  # ORG fails through B
+        self.up.challenge_failed(NET, old)
+        self.assertEqual(self.up.active, NET)
+
     def test_an_exit_cloudflare_holds_back_is_blocked_for_an_hour(self) -> None:
         self.api.reply = lease(A)
         self.refresh()

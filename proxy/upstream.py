@@ -91,6 +91,8 @@ class Upstream:
         self._index = 0
         self._failures = 0
         self._demoted_at = 0.0
+        # The route whose unsolved challenge began the cooldown; None when connection failures did.
+        self._demoted_on: Route | None = None
         # Bumped on every switch made by demote().
         self.demotions = 0
         # Mirrors whose challenge was not solved: mirror -> (route, when).
@@ -183,28 +185,34 @@ class Upstream:
             self._index = (self._index + 1) % len(self.mirrors)
             self._failures = 0
             self._demoted_at = time.time()
+            self._demoted_on = None
             log.warning("%s keeps failing, switching to %s", mirror, self.mirrors[self._index])
 
-    def demote(self, mirror: str) -> None:
+    def demote(self, mirror: str, route: Route | None = None) -> None:
         """Move off ``mirror`` now because its challenge cannot be solved.
 
         Such a mirror still answers, so the failure counter never sees it:
         index.php goes through while every search gets the interstitial. Waiting
         for it to recover would mean answering 502 for as long as it stays broken.
         The preferred mirror is not taken back before its cooldown is over, so
-        two broken mirrors do not take turns on every request.
+        two broken mirrors do not take turns on every request. A challenge that
+        failed on another way out says nothing about ``route``, so when that began
+        the cooldown and ``route`` is the pool exit in use, it is not waited out.
         """
+        in_use = route is not None and route.is_pool and route is self.router.current()
         with self._state_lock:
             self._maybe_restore_preferred()
             if self.mirrors[self._index] != mirror or len(self.mirrors) < 2:
                 return
             target = (self._index + 1) % len(self.mirrors)
             cooling = time.time() - self._demoted_at < config.MIRROR_RECHECK_SECONDS
-            if target == 0 and config.MIRROR_RECHECK_SECONDS > 0 and cooling:
+            elsewhere = in_use and self._demoted_on is not None and self._demoted_on is not route
+            if target == 0 and config.MIRROR_RECHECK_SECONDS > 0 and cooling and not elsewhere:
                 log.warning("%s cannot get past the challenge either; staying until the cooldown is over", mirror)
                 return
             if self._index == 0:
                 self._demoted_at = time.time()
+                self._demoted_on = route
             self._index = target
             self._failures = 0
             self.demotions += 1
@@ -218,7 +226,7 @@ class Upstream:
         over, so the new way out is tried without waiting out a cooldown.
         Without ``blames_exit`` the mirror is only demoted.
         """
-        self.demote(mirror)
+        self.demote(mirror, route)
         if not route.is_pool or not blames_exit:
             return
         with self._state_lock:
@@ -236,6 +244,7 @@ class Upstream:
             self._index = 0
             self._failures = 0
             self._demoted_at = 0.0
+            self._demoted_on = None
             self.demotions += 1
 
     def challenge_passed(self) -> None:

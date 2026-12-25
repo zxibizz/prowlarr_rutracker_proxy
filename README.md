@@ -133,7 +133,8 @@ The account stays out of the choice:
   one. A request that works after an hour on the exit starts the count over.
   An exit where FlareSolverr solves the challenge on no mirror is given up the
   same way at once, but blocked for at least an hour, and the mirrors' cooldown is
-  reset. Only a timeout or a
+  reset. A cooldown begun by a challenge that failed on another way out does not
+  keep that mirror from being tried through a new exit. Only a timeout or a
   Cloudflare block counts (not a browser fault), and a page other than
   `index.php` served by any mirror starts the count over.
   A solve reported without a clearance cookie counts as failed. While the pool
