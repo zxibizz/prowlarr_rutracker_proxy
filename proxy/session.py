@@ -32,13 +32,15 @@ import urllib.parse
 from http.cookies import SimpleCookie
 
 from . import config
-from .flaresolverr import ChallengeUnsolved, FlareSolverr, FlareSolverrError, looks_like_challenge
+from .flaresolverr import CLEARANCE_PREFIXES, ChallengeUnsolved, FlareSolverr, FlareSolverrError, looks_like_challenge
+from .lease import Route
 from .upstream import Upstream, UpstreamResponse
 
 log = logging.getLogger("session")
 
 LOGIN_PATH = "/forum/login.php"
 INDEX_PATH = "/forum/index.php"
+SEARCH_PATH = "/forum/tracker.php"
 
 # A challenge that survives this many solves is not going to clear by retrying.
 MAX_LOGIN_ATTEMPTS = 3
@@ -234,7 +236,9 @@ class RuTrackerSession:
                     self.upstream.challenge_failed(mirror, route, exc.blames_exit)
                 return None
 
-            self.upstream.challenge_passed()
+            # Without a clearance the page may not have been challenged at all, which proves nothing.
+            won = any(name.startswith(CLEARANCE_PREFIXES) for name in cookies)
+            self.upstream.challenge_passed(route if won else None)
             # bb_session may come back too if the browser was already logged in.
             self.cf_cookies = {name: value for name, value in cookies.items() if name != "bb_session"}
             self.cf_by_mirror[mirror] = dict(self.cf_cookies)
@@ -262,6 +266,27 @@ class RuTrackerSession:
             self.clearance_mirror = None
             self._save()
         log.info("the exit changed; dropped the Cloudflare clearance")
+
+    @property
+    def solving(self) -> bool:
+        """Whether a challenge is being solved for real traffic right now."""
+        return self._clearance_lock.locked()
+
+    def prepare_clearance(self, route: Route) -> None:
+        """Win the clearance of a new exit before a search needs it.
+
+        Only on an exit that passed before: on any other a failure would give it
+        up and take the next, burning the day's changes with nobody searching.
+        """
+        router = self.upstream.router
+        if not self.solver.enabled or not route.is_pool or not router.is_proven(route.exit):
+            return
+        generation = self._clearance_generation
+        for _ in config.MIRRORS:
+            if route is not router.current():
+                return
+            if self.refresh_clearance(generation, SEARCH_PATH, demote=True):
+                return
 
     # ------------------------------------------------------------------ login
     def ensure(self) -> None:

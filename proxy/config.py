@@ -131,6 +131,12 @@ ROUTE_SLOW_SECONDS = _float("ROUTE_SLOW_SECONDS", 8.0)
 ROUTE_SLOW_STREAK = _int("ROUTE_SLOW_STREAK", 3)
 # This many failed requests in a row through the lease fall back to SOCKS5.
 ROUTE_FAIL_STREAK = _int("ROUTE_FAIL_STREAK", 2)
+# Look for a spare exit that passes Cloudflare while the current one still works,
+# through a second lease (LEASE_NAME + "-standby") and without the account.
+STANDBY_ENABLED = _bool("STANDBY_ENABLED", True)
+# The pause between two candidates, and how often a spare is put to the test again.
+STANDBY_INTERVAL_SECONDS = _float("STANDBY_INTERVAL_SECONDS", 300.0)
+STANDBY_RECHECK_SECONDS = _float("STANDBY_RECHECK_SECONDS", 21600.0)
 LEASE_STATE_PATH = os.path.join(STATE_DIR, "lease.json")
 
 # ------------------------------------------------------------------ flaresolverr

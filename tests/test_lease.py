@@ -149,7 +149,7 @@ class PutTest(_Configured):
         self.assertEqual(route.exit, A)
         self.assertEqual(route.proxy_url, "http://rutracker:lease@pool.test:8080")
         self.assertEqual(self.events, [(None, A)])
-        self.assertEqual(self.saved(), {"exit": A, "switches": []})
+        self.assertEqual(self.saved(), {"exit": A, "switches": [], "proven": {}, "doubted": []})
         self.assertEqual(stat.S_IMODE(os.stat(config.LEASE_STATE_PATH).st_mode), 0o600)
         status = router.status()
         self.assertEqual((status["exit"], status["state"], status["generation"]), (A, "active", 1))
@@ -187,7 +187,7 @@ class PutTest(_Configured):
         self.assertEqual(router.current().exit, B)
         self.assertEqual(self.events[-1], (A, B))
         self.assertEqual(router.status()["switches_24h"], 1)
-        self.assertEqual(self.saved(), {"exit": B, "switches": [self.now]})
+        self.assertEqual(self.saved(), {"exit": B, "switches": [self.now], "proven": {}, "doubted": []})
 
     def test_switch_limit_means_socks5_until_the_day_passes(self) -> None:
         self.override(LEASE_MAX_SWITCHES_PER_DAY=1)
@@ -592,7 +592,7 @@ class LeasePortTest(_Configured):
         self.assertIs(router.current(), route)
         self.assertEqual(self.browser_proxy(router), {"url": "http://pool.test:8091"})
         self.assertEqual(self.events, [(None, A)])
-        self.assertEqual(self.saved(), {"exit": A, "switches": []})
+        self.assertEqual(self.saved(), {"exit": A, "switches": [], "proven": {}, "doubted": []})
 
     def test_no_port_means_socks5_with_the_pools_reason(self) -> None:
         self.api.reply = {**lease(A, reason="no free lease port"), "port": None}

@@ -45,6 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import config
 from .flaresolverr import FlareSolverr, looks_like_challenge
 from .lease import Router
+from .standby import Standby
 from .session import CaptchaRequired, LoginFailed, LOGGED_IN_MARKER, RuTrackerSession
 from .upstream import Upstream, UpstreamError
 
@@ -305,6 +306,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "route": self.server.upstream.router.status(),
+                    "standby": self.server.standby.status(),
                     "upstream": self.server.upstream.status(),
                     "session": self.server.session.status(),
                     "flaresolverr": {
@@ -439,10 +441,11 @@ class ProxyServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, handler, upstream, session, solver):
+    def __init__(self, address, handler, upstream, session, solver, standby):
         self.upstream = upstream
         self.session = session
         self.solver = solver
+        self.standby = standby
         super().__init__(address, handler)
 
 
@@ -461,14 +464,17 @@ def main() -> None:
         solver.destroy()
         upstream.forget_route(previous)
         session.forget_clearance()
+        session.prepare_clearance(current)
 
     router.on_switch(switched)
     router.start()
+    standby = Standby(router, busy=lambda: session.solving)
+    standby.start()
 
     # Logging in can take a browser launch; do not hold up the listener for it.
     threading.Thread(target=_warm_up, args=(session,), daemon=True).start()
 
-    server = ProxyServer((config.BIND, config.PORT), ProxyHandler, upstream, session, solver)
+    server = ProxyServer((config.BIND, config.PORT), ProxyHandler, upstream, session, solver, standby)
     log.info("listening on %s:%s", config.BIND, config.PORT)
     log.info("mirrors: %s", ", ".join(config.MIRRORS))
     log.info("point the RuTracker indexer's Base Url here, trailing slash included")

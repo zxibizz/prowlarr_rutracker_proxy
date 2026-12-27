@@ -53,6 +53,10 @@ HOP_BY_HOP = {
 }
 
 
+# Pages Cloudflare is known to challenge: only these prove that an exit gets past it.
+CHALLENGED_PATHS = ("/forum/tracker.php", "/forum/login.php")
+
+
 class UpstreamError(Exception):
     """No mirror could serve the request."""
 
@@ -247,10 +251,15 @@ class Upstream:
             self._demoted_on = None
             self.demotions += 1
 
-    def challenge_passed(self) -> None:
-        """A challenge was solved or not raised, so the way out can pass Cloudflare."""
+    def challenge_passed(self, route: Route | None = None) -> None:
+        """A challenge was solved or not raised, so the way out can pass Cloudflare.
+
+        ``route`` is given when that is certain, and its exit is remembered.
+        """
         with self._state_lock:
             self._unsolved.clear()
+        if route is not None:
+            self.router.note_proven(route)
 
     def _note_success(self, mirror: str) -> None:
         with self._state_lock:
@@ -305,7 +314,8 @@ class Upstream:
                 and path_qs.partition("?")[0] != "/forum/index.php"
                 and not looks_like_challenge(response.status_code, list(response.headers.items()), response.content)
             ):
-                self.challenge_passed()
+                proves = path_qs.partition("?")[0] in CHALLENGED_PATHS
+                self.challenge_passed(getattr(response, "route", None) if proves else None)
             return self._project(response, mirror)
 
         raise UpstreamError(f"no mirror could serve {method} {path_qs}") from last_error
@@ -354,6 +364,8 @@ class Upstream:
             # from a second address seconds later.
             raise RouteFailed(f"{route.name}: {exc}") from exc
         self.router.note(route, elapsed=response.elapsed.total_seconds())
+        # The one that really carried it: a retry above may have taken another.
+        response.route = route
         return response
 
     def _be_polite(self) -> None:

@@ -139,6 +139,22 @@ The account stays out of the choice:
   `index.php` served by any mirror starts the count over.
   A solve reported without a clearance cookie counts as failed. While the pool
   still holds a blocked exit, each check asks it for another one.
+* **An exit that passed Cloudflare is remembered.** The pool knows whether an exit
+  connects, not whether Cloudflare lets it through, and few do. An exit that won a
+  clearance or served `tracker.php` / `login.php` is "proven" for 14 days (kept in
+  `lease.json`): the proxy asks for it first, returns to it from an unproven one by
+  dropping the lease and taking it anew (after asking on a passing lease,
+  `<LEASE_NAME>-check`, whether the pool still has it), and does not give it up for
+  being slow. Once its challenge fails it is blocked for `LEASE_CHECK_SECONDS` and
+  returned to only after passing the background test below. Moves back count towards `LEASE_MAX_SWITCHES_PER_DAY`.
+* **A spare is found ahead of time.** In the background, on a second lease
+  (`<LEASE_NAME>-standby`), the proxy tries the pool's exits one by one against the
+  challenge of `tracker.php` until one passes on any mirror, then keeps it leased and tests it
+  again every `STANDBY_RECHECK_SECONDS`. The account takes no part: no login and no
+  `bb_session`. When the current exit fails, traffic moves to the spare at once, and
+  its clearance is won right after the move, not on the next search. The search
+  stands aside while a challenge is being solved for real traffic. It needs
+  FlareSolverr and one more port in the pool's `LEASE_PORT_RANGE`.
 
 FlareSolverr's browser must leave from the same address as the requests that
 carry its clearance. FlareSolverr's Chrome cannot use a proxy that wants a
@@ -248,6 +264,7 @@ tests/                                offline unit tests
 proxy/config.py                       every environment knob, in one place
 proxy/upstream.py                     routing requests, mirror failover, hostname rewriting
 proxy/lease.py                        the lease from the pool, SOCKS5 as the fallback
+proxy/standby.py                      the background search for a spare exit
 proxy/session.py                      login, bb_session/cf_clearance, captcha handling
 proxy/flaresolverr.py                 challenge detection and solving
 proxy/app.py                          the listener: routing and local endpoints
@@ -263,7 +280,7 @@ scripts/test_indexer.py               end to end through Prowlarr
 | `/forum/...` | the tracker itself |
 | `GET /healthz` | container healthcheck; 503 when `HEALTH_PROBE_URL` can't be fetched through SOCKS5 |
 | `GET /` | what this service is and how it is wired |
-| `GET /status` | route (lease exit and state, switches today), active mirror, session age, clearance cookies, last error |
+| `GET /status` | route (lease exit and state, switches today, exits that passed Cloudflare), the spare exit, active mirror, session age, clearance cookies, last error |
 | `GET /captcha` | the pending login captcha image, when there is one |
 | `POST /login` | finish a captcha-blocked login: `code=<value>` |
 
@@ -287,6 +304,9 @@ scripts/test_indexer.py               end to end through Prowlarr
 | `LEASE_MIN_SWITCH_SECONDS` | `1800` | least time between two exits of the lease |
 | `LEASE_MAX_SWITCHES_PER_DAY` | `4` | moves onto a lease per 24 h (a new exit, or back from SOCKS5); past that, SOCKS5 |
 | `LEASE_TTL` | `1800` | the lease expires this long after its last renewal |
+| `STANDBY_ENABLED` | `true` | look for a spare exit that passes Cloudflare in the background |
+| `STANDBY_INTERVAL_SECONDS` | `300` | the pause between two candidates (five times longer after 24 failures in a row) |
+| `STANDBY_RECHECK_SECONDS` | `21600` | how often a found spare is tested again |
 | `ROUTE_FAIL_STREAK` | `2` | failures in a row through the lease before falling back to SOCKS5 |
 | `ROUTE_SLOW_SECONDS` / `ROUTE_SLOW_STREAK` | `8` / `3` | this many slower requests in a row ask the pool for a faster exit |
 | `FLARESOLVERR_LEASE_PROXY_HOST` | — | the pool's host as FlareSolverr's browser reaches it, e.g. `pool` (no scheme, no port; the pool hands out the port). Empty with FlareSolverr enabled means no lease, SOCKS5 only |
