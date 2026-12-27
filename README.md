@@ -149,10 +149,13 @@ The account stays out of the choice:
   returned to only after passing the background test below. Moves back count towards `LEASE_MAX_SWITCHES_PER_DAY`.
 * **A spare is found ahead of time.** In the background, on a second lease
   (`<LEASE_NAME>-standby`), the proxy tries the pool's exits one by one against the
-  challenge of `tracker.php` until one passes on any mirror, then keeps it leased and tests it
+  challenge of `tracker.php` until one passes, then keeps it leased and tests it
   again every `STANDBY_RECHECK_SECONDS`. The account takes no part: no login and no
   `bb_session`. When the current exit fails, traffic moves to the spare at once, and
   its clearance is won right after the move, not on the next search. The search
+  passes over a candidate Cloudflare held back for 3 days (6 hours when the browser
+  failed instead) and its /24 or /48 neighbours for a day, across restarts
+  (`standby.json`); with nobody new left it waits 25 minutes before going round again. It
   stands aside while a challenge is being solved for real traffic. It needs
   FlareSolverr and one more port in the pool's `LEASE_PORT_RANGE`.
 
@@ -305,7 +308,7 @@ scripts/test_indexer.py               end to end through Prowlarr
 | `LEASE_MAX_SWITCHES_PER_DAY` | `4` | moves onto a lease per 24 h (a new exit, or back from SOCKS5); past that, SOCKS5 |
 | `LEASE_TTL` | `1800` | the lease expires this long after its last renewal |
 | `STANDBY_ENABLED` | `true` | look for a spare exit that passes Cloudflare in the background |
-| `STANDBY_INTERVAL_SECONDS` | `300` | the pause between two candidates (five times longer after 24 failures in a row) |
+| `STANDBY_INTERVAL_SECONDS` | `90` | the pause between two candidates |
 | `STANDBY_RECHECK_SECONDS` | `21600` | how often a found spare is tested again |
 | `ROUTE_FAIL_STREAK` | `2` | failures in a row through the lease before falling back to SOCKS5 |
 | `ROUTE_SLOW_SECONDS` / `ROUTE_SLOW_STREAK` | `8` / `3` | this many slower requests in a row ask the pool for a faster exit |

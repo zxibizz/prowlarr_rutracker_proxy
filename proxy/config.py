@@ -135,9 +135,10 @@ ROUTE_FAIL_STREAK = _int("ROUTE_FAIL_STREAK", 2)
 # through a second lease (LEASE_NAME + "-standby") and without the account.
 STANDBY_ENABLED = _bool("STANDBY_ENABLED", True)
 # The pause between two candidates, and how often a spare is put to the test again.
-STANDBY_INTERVAL_SECONDS = _float("STANDBY_INTERVAL_SECONDS", 300.0)
+STANDBY_INTERVAL_SECONDS = _float("STANDBY_INTERVAL_SECONDS", 90.0)
 STANDBY_RECHECK_SECONDS = _float("STANDBY_RECHECK_SECONDS", 21600.0)
 LEASE_STATE_PATH = os.path.join(STATE_DIR, "lease.json")
+STANDBY_STATE_PATH = os.path.join(STATE_DIR, "standby.json")
 
 # ------------------------------------------------------------------ flaresolverr
 FLARESOLVERR_URL = _text("FLARESOLVERR_URL", "http://flaresolverr:8191").rstrip("/")

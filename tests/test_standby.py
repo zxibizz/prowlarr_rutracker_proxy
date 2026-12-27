@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import json
+import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 from proxy import config
+import requests
+
 from proxy.flaresolverr import ChallengeUnsolved, FlareSolverrError
 from proxy.lease import ApiError, Router
 from proxy.session import RuTrackerSession
-from proxy.standby import MAX_SKIPS, PATIENCE, SKIP_SECONDS, SLOW_FACTOR, Standby
+from proxy.standby import REJECT_SECONDS, ROUND_SECONDS, SKIP_SECONDS, Standby
 from proxy.upstream import Upstream
-from test_lease import A, B, C, _Configured, lease
+from test_lease import _Configured, lease
 
-D = "203.0.113.4"
+# Each in a network of its own.
+A, B, C = "203.0.113.1", "203.0.114.2", "203.0.115.3"
+D = "203.0.116.4"
 MAIN, SPARE = "rutracker", "rutracker-standby"
 
 
@@ -56,6 +61,13 @@ class Pool:
 
 class _Pooled(_Configured):
     overrides = {"LEASE_MAX_SWITCHES_PER_DAY": 100}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.override(
+            STANDBY_STATE_PATH=os.path.join(os.path.dirname(config.LEASE_STATE_PATH), "standby.json"),
+            MIRRORS=["https://rutracker.org", "https://rutracker.net"],
+        )
 
     def pooled(self, *exits: str) -> Router:
         self.pool = Pool(*exits)
@@ -242,7 +254,7 @@ class StandbyTest(_Pooled):
         self.assertEqual(pauses, [config.STANDBY_INTERVAL_SECONDS] * 2 + [config.LEASE_CHECK_SECONDS])
         self.assertEqual((router.spare(), standby.status()["exit"]), (D, D))
         self.assertEqual(router.current().exit, A)
-        self.assertTrue(router.is_blocked(B))
+        self.assertFalse(router.is_blocked(B))
 
         standby.step()
         self.assertEqual(self.tried, [B, C, D])
@@ -267,7 +279,7 @@ class StandbyTest(_Pooled):
         self.assertEqual(router.current().exit, B)
 
     def test_a_dead_proven_exit_does_not_restart_the_search(self) -> None:
-        exits = [f"198.51.100.{n}" for n in range(1, 13)]
+        exits = [f"198.51.{n}.1" for n in range(1, 13)]
         router = self.pooled(*exits)
         router.note_proven(router.current())
         router.prove(A)  # gone from the pool
@@ -282,22 +294,100 @@ class StandbyTest(_Pooled):
         standby._passes = mock.Mock(side_effect=FlareSolverrError("net::ERR_TIMED_OUT"))
         standby.step()
         self.assertFalse(router.is_blocked(B))
-        self.assertEqual(self.pool.leases[SPARE]["exit"], C)
+        self.assertTrue(standby._is_rejected(B))
+        self.assertFalse(standby._is_rejected("203.0.114.99"))  # says nothing of its neighbours
+        self.now += 6 * 3600
+        self.assertFalse(standby._is_rejected(B))
 
-    def test_it_stands_aside_for_real_traffic_and_slows_down_without_luck(self) -> None:
+    def test_flaresolverr_down_is_no_candidates_fault(self) -> None:
+        standby = self.standby(self.pooled(A, B), set())
+        standby._passes = mock.Mock(side_effect=requests.ConnectionError())
+        with self.assertRaises(requests.ConnectionError):
+            standby.step()
+        self.assertEqual(standby._rejected, {})
+
+    def test_the_turned_down_are_remembered_with_their_neighbours(self) -> None:
+        near, far, near6, far6 = "198.51.100.7", "198.51.101.7", "2001:db8:1:2::1", "2001:db8:2::1"
+        standby = self.standby(self.pooled(A), set())
+        standby._reject("198.51.100.1", True)
+        standby._reject("2001:db8:1::1", True)
+        again = Standby(self.router(), clock=lambda: self.now)
+        self.assertEqual([again._is_rejected(x) for x in (near, far, near6, far6)], [True, False, True, False])
+        self.now += 86400
+        self.assertFalse(again._is_rejected(near))
+        self.assertTrue(again._is_rejected("198.51.100.1"))
+        self.now += REJECT_SECONDS
+        self.assertFalse(again._is_rejected("198.51.100.1"))
+
+    def test_a_candidate_gets_one_failed_challenge_and_a_known_exit_all(self) -> None:
+        router = self.pooled(A, B)
+        standby = Standby(router, clock=lambda: self.now)
+        standby._passes = mock.Mock(side_effect=ChallengeUnsolved("Timeout after 90.0 seconds."))
+        route = router.current()
+        self.assertIs(standby._check(route, thorough=False)[0], False)
+        self.assertEqual(standby._passes.call_count, 1)
+        self.assertIs(standby._check(route, thorough=True)[0], False)
+        self.assertEqual(standby._passes.call_count, 3)
+
+    def test_a_known_exit_that_cannot_be_told_does_not_hold_up_the_search(self) -> None:
+        router = self.pooled(A, B, C)
+        router.note_proven(router.current())
+        router.prove(B)
+        tried = []
+
+        def passes(route, mirror):
+            tried.append(route.exit)
+            raise FlareSolverrError("net::ERR_TUNNEL_CONNECTION_FAILED")
+
+        standby = Standby(router, clock=lambda: self.now)
+        standby._passes = passes
+        for _ in range(3):
+            self.now += standby.step()
+        self.assertEqual(sorted(set(tried)), [B, C])
+        self.assertTrue(router.is_proven(B))
+
+    def test_the_mirror_in_use_is_tried_first(self) -> None:
+        router = self.pooled(A)
+        router.mirror_fn = lambda: config.MIRRORS[1]
+        standby = Standby(router)
+        standby._passes = mock.Mock(return_value=True)
+        standby._check(router.current(), thorough=False)
+        self.assertEqual(standby._passes.call_args.args[1], config.MIRRORS[1])
+
+    def test_no_lease_port_turns_nobody_down(self) -> None:
+        router = self.pooled(A, B)
+        standby = self.standby(router, set())
+        self.assertEqual(standby._try(B, None), config.LEASE_CHECK_SECONDS)
+        self.assertEqual((self.tried, standby._rejected), ([], {}))
+
+    def test_a_refusal_to_move_does_not_end_the_round_at_once(self) -> None:
+        standby = self.standby(self.pooled(A), set())
+        pauses = [standby._pass_over(A, "not switched: no other exit passed the probe") for _ in range(3)]
+        self.assertEqual(pauses, [config.LEASE_CHECK_SECONDS] * 2 + [ROUND_SECONDS])
+
+    def test_a_known_exit_that_fails_is_blocked_not_turned_down(self) -> None:
+        router = self.pooled(A, B)
+        router.note_proven(router.current())
+        router.prove(B)
+        standby = self.standby(router, set())
+        standby.step()
+        self.assertTrue(router.is_blocked(B))
+        self.assertFalse(router.is_proven(B))
+        self.assertEqual(standby._rejected, {})
+
+    def test_it_stands_aside_for_real_traffic(self) -> None:
         router = self.pooled(A, B)
         standby = self.standby(router, set())
         standby.busy = lambda: True
         standby.step()
         self.assertEqual(self.tried, [])
-        standby.busy = lambda: False
-        standby._misses = PATIENCE
-        self.assertEqual(standby.step(), config.STANDBY_INTERVAL_SECONDS * SLOW_FACTOR)
 
     def test_with_nobody_to_try_it_stops_hurrying(self) -> None:
         standby = self.standby(self.pooled(A), set())
-        pauses = [standby.step() for _ in range(MAX_SKIPS + 1)]
-        self.assertEqual(pauses, [SKIP_SECONDS] * MAX_SKIPS + [config.STANDBY_INTERVAL_SECONDS])
+        self.assertEqual([standby.step() for _ in range(2)], [SKIP_SECONDS, ROUND_SECONDS])
+        for reason in ("not switched: selection rate limited, retry in 9 s", "not switched: probe budget exhausted"):
+            for _ in range(3):
+                self.assertEqual(standby._pass_over(A, reason), SKIP_SECONDS)
 
     def test_it_can_be_switched_off(self) -> None:
         self.override(STANDBY_ENABLED=False)

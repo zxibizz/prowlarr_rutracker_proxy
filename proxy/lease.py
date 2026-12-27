@@ -281,6 +281,11 @@ class Router:
         with self._lock:
             return self._is_proven_locked(exit)
 
+    def is_remembered(self, exit: str | None) -> bool:
+        """Whether ``exit`` passed Cloudflare once, even if it is in doubt since."""
+        with self._lock:
+            return self._is_remembered_locked(exit)
+
     def spare(self) -> str | None:
         """The exit to keep in reserve: a proven one, else one that passed before and is worth another test."""
         with self._lock:
